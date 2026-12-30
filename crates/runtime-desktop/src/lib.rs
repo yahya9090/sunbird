@@ -1554,6 +1554,7 @@ impl Platform for Desktop {
          Tweak::YoutubeEmbedAds => Hold::YoutubeEmbedAds,
          Tweak::YoutubeEmbedUnblock => Hold::YoutubeEmbedUnblock,
          Tweak::AnimateImages => Hold::AnimateImages,
+         Tweak::SpotifyEmbedVolume(percent) => Hold::SpotifyEmbedVolume(percent),
       };
       holds::take(plugin, hold)
          .map(Holding::Tweak)

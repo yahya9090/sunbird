@@ -96,6 +96,8 @@ pub enum Hold {
    YoutubeEmbedUnblock,
    /// Avatars, icons and banners always move ([`crate::animated_images`]).
    AnimateImages,
+   /// Spotify embeds play at this volume ([`crate::embed_script`]).
+   SpotifyEmbedVolume(u8),
 }
 
 struct Held {
@@ -154,6 +156,7 @@ impl Hold {
          Self::YoutubeEmbedAds => "YouTube embed ads",
          Self::YoutubeEmbedUnblock => "refused YouTube embeds",
          Self::AnimateImages => "always animated images",
+         Self::SpotifyEmbedVolume(_) => "Spotify embed volume",
       }
    }
 }
@@ -304,9 +307,11 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::HiddenRow(_) => composer::buttons::ids_hooked(),
       Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 => true,
       #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
-      Hold::YoutubeEmbedAds | Hold::YoutubeEmbedUnblock => crate::embed_script::hooked(),
+      Hold::YoutubeEmbedAds | Hold::YoutubeEmbedUnblock | Hold::SpotifyEmbedVolume(_) => {
+         crate::embed_script::hooked()
+      },
       #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
-      Hold::YoutubeEmbedAds | Hold::YoutubeEmbedUnblock => false,
+      Hold::YoutubeEmbedAds | Hold::YoutubeEmbedUnblock | Hold::SpotifyEmbedVolume(_) => false,
       #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
       Hold::AnimateImages => crate::animated_images::ready(),
       #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
@@ -407,7 +412,8 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::CallIdleOff(_)
          | Hold::YoutubeEmbedAds
          | Hold::YoutubeEmbedUnblock
-         | Hold::AnimateImages => {},
+         | Hold::AnimateImages
+         | Hold::SpotifyEmbedVolume(_) => {},
       }
       false
    });
@@ -539,12 +545,19 @@ fn apply(held: &[Held]) {
    }));
    phoenix_ui_desktop::take_f1(held.iter().any(|entry| entry.hold == Hold::NoF1));
    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
-   crate::embed_script::set(
-      held.iter().any(|entry| entry.hold == Hold::YoutubeEmbedAds),
-      held
+   crate::embed_script::set(crate::embed_script::Held {
+      ads:     held.iter().any(|entry| entry.hold == Hold::YoutubeEmbedAds),
+      unblock: held
          .iter()
          .any(|entry| entry.hold == Hold::YoutubeEmbedUnblock),
-   );
+      spotify: held.iter().rev().find_map(|entry| {
+         if let Hold::SpotifyEmbedVolume(percent) = entry.hold {
+            Some(percent)
+         } else {
+            None
+         }
+      }),
+   });
    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
    crate::animated_images::enable(held.iter().any(|entry| entry.hold == Hold::AnimateImages));
 }
