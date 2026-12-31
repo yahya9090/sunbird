@@ -180,7 +180,9 @@ unsafe extern "C" fn color(colors: *const u8, rgba: u32, from: usize) -> u32 {
 fn stand_in(rgba: u32, from: usize) -> Option<usize> {
    if rgba == WHITE {
       let brand = BRAND_FROM.load(Ordering::Relaxed);
-      return (brand != 0 && from.wrapping_sub(brand) < PAIR_REACH).then_some(ON_BRAND);
+      // A call that asks for both, one after the other, says nothing of a pair.
+      let after = from.wrapping_sub(brand);
+      return (brand != 0 && (1..PAIR_REACH).contains(&after)).then_some(ON_BRAND);
    }
    let token = token(rgba >> 8)?;
    if token <= BRAND_ACTIVE {
@@ -224,6 +226,7 @@ mod tests {
       assert_eq!(stand_in(0x5865_F2FF, 0x1000), Some(BRAND));
       assert_eq!(stand_in(WHITE, 0x1010), Some(ON_BRAND));
       assert_eq!(stand_in(WHITE, 0x0FF0), None);
+      assert_eq!(stand_in(WHITE, 0x1000), None, "the same call");
       assert_eq!(stand_in(WHITE, 0x2000), None);
       assert_eq!(stand_in(0x1234_56FF, 0x1010), None);
    }

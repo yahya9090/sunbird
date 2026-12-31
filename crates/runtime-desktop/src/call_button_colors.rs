@@ -187,7 +187,9 @@ unsafe extern "C" fn detour(out: *mut Colors, kind: u8, theme: *const ThemeRef) 
                .read_unaligned()
          };
          out.write(Colors {
-            filled: u32::from(kind != Kind::Clear),
+            // Also at rest: only the half of a split button under the pointer
+            // would get a fill.
+            filled: 1,
             fill:   token(fill),
             icon:   token(icon),
             hover:  token(hover),
