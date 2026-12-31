@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yahya9090 <yahya9090@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 15:33:49 +0300
+Subject: [PATCH] sigs(slider): allow shared_candidates even when anchor is
+ stored inline
+
+---
+ crates/sigs/src/locate/hosted/slider.rs | 4 +---
+ 1 file changed, 1 insertion(+), 3 deletions(-)
+
+diff --git a/crates/sigs/src/locate/hosted/slider.rs b/crates/sigs/src/locate/hosted/slider.rs
+index 1c62bdb..97bd1a5 100644
+--- a/crates/sigs/src/locate/hosted/slider.rs
++++ b/crates/sigs/src/locate/hosted/slider.rs
+@@ -174,9 +174,7 @@ fn shared_candidates(ix: &Index<'_>) -> Vec<usize> {
+    for anchor in ANCHORS {
+       for hit in ix.text(anchor) {
+          for page in ix.loaders(hit..hit + 1) {
+-            if !inlined(ix, &page, hit)
+-               && let Ok(calls) = calls_from(ix, &page, hit)
+-            {
++            if let Ok(calls) = calls_from(ix, &page, hit) {
+                candidates.extend(constructors(calls, hit, anchor));
+             }
+          }
