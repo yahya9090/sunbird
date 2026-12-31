@@ -17,6 +17,8 @@ mod backdrop;
 mod badges;
 mod builtins;
 mod cache;
+#[cfg(all(target_os = "linux", x86_desktop))]
+mod call_button_colors;
 mod call_buttons;
 mod call_idle;
 mod channel_gate;
@@ -66,6 +68,8 @@ mod media_actions {
    pub const fn note_row(_message: u64, _event: *const std::ffi::c_void) {}
 }
 mod fetch;
+#[cfg(all(target_os = "linux", x86_desktop))]
+mod fixed_colors;
 mod floating_panels;
 mod folder_column;
 mod folder_icons;
@@ -750,6 +754,10 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("start_minimized", start_minimized::install);
    feature("gpui_font", || gpui_font::install(&image, &ix));
    feature("mana_theme", || mana_theme::install(&image, &ix));
+   #[cfg(all(target_os = "linux", x86_desktop))]
+   feature("call_button_colors", || call_button_colors::install(&image, &ix));
+   #[cfg(all(target_os = "linux", x86_desktop))]
+   feature("fixed_colors", || fixed_colors::install(&image, &ix));
    feature("gpui_theme", || gpui_theme::install(&image, &ix));
    feature("element_rules", || elements::install(&image, &ix));
    feature("window_frames", || frames::install(&ix));

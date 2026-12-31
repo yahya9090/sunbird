@@ -410,6 +410,16 @@ pub static VOICE_SETTINGS: Locator<locate::voice_settings::VoiceSettings> =
       locate::voice_settings::voice_settings(ix)
    });
 #[cfg(all(target_os = "linux", x86_desktop))]
+pub static FIXED_COLOR: Locator<locate::fixed_color::FixedColor> =
+   Locator::new("fixed_color::fixed_color", |ix| {
+      locate::fixed_color::fixed_color(ix)
+   });
+#[cfg(all(target_os = "linux", x86_desktop))]
+pub static CALL_BUTTON: Locator<locate::fixed_color::CallButton> =
+   Locator::new("fixed_color::call_button", |ix| {
+      locate::fixed_color::call_button(ix)
+   });
+#[cfg(all(target_os = "linux", x86_desktop))]
 pub static SPEAKING: Locator<usize> =
    Locator::new("voice_settings::speaking", |ix| locate::voice_settings::speaking(ix));
 #[cfg(all(windows, x86_desktop))]
@@ -672,6 +682,10 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &VOICE_SETTINGS,
       #[cfg(all(target_os = "linux", x86_desktop))]
       &SPEAKING,
+      #[cfg(all(target_os = "linux", x86_desktop))]
+      &FIXED_COLOR,
+      #[cfg(all(target_os = "linux", x86_desktop))]
+      &CALL_BUTTON,
       #[cfg(all(windows, x86_desktop))]
       &GO_LIVE_CONTROLS,
       &BUILTIN_TABLE,

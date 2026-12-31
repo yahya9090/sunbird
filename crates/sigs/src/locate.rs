@@ -155,6 +155,8 @@ pub mod voice_join;
 #[cfg(desktop_locators)]
 pub mod voice_settings;
 #[cfg(desktop_locators)]
+pub mod fixed_color;
+#[cfg(desktop_locators)]
 pub mod titlebar;
 #[cfg(desktop_locators)]
 pub mod tokio;
@@ -989,6 +991,34 @@ pub const LOCATORS: &[Locator] = &[
          use phoenix_hook::image::Format;
          if redraw_desktop(ix) && ix.image.format == Format::Elf {
             voice_settings::voice_settings(ix).map(|found| format!("{found:x?}"))
+         } else {
+            Ok("unsupported desktop target".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "fixed color",
+      families: DESKTOP,
+      run:      |ix| {
+         use phoenix_hook::image::Format;
+         if redraw_desktop(ix) && ix.image.format == Format::Elf {
+            let found = fixed_color::fixed_color(ix)?;
+            hookable(ix, found.color).map(|entry| format!("{found:x?}, {entry}"))
+         } else {
+            Ok("unsupported desktop target".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "call button",
+      families: DESKTOP,
+      run:      |ix| {
+         use phoenix_hook::image::Format;
+         if redraw_desktop(ix) && ix.image.format == Format::Elf {
+            let found = fixed_color::call_button(ix)?;
+            hookable(ix, found.colors).map(|entry| format!("{found:x?}, {entry}"))
          } else {
             Ok("unsupported desktop target".to_owned())
          }

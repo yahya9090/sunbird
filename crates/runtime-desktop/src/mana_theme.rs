@@ -498,6 +498,26 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    );
 }
 
+/// Whether the installed colors are a Sunbird theme's.
+#[cfg(all(target_os = "linux", x86_desktop))]
+pub fn themed() -> bool {
+   SUNBIRD_THEMED.load(Ordering::Relaxed)
+}
+
+/// Where each of `names` sits in a color table, `u32::MAX` for one this build
+/// lacks, or `None` unless a table is `size` bytes.
+#[cfg(all(target_os = "linux", x86_desktop))]
+pub fn token_offsets<const N: usize>(names: &[&str; N], size: usize) -> Option<[u32; N]> {
+   let hooks = HOOKS.get().filter(|hooks| hooks.colors_size == size)?;
+   let mut table = AlignedBuf::filled(size, 0);
+   let base = table.as_mut_ptr() as usize;
+   Some(names.map(|name| {
+      lookup_token_mut(hooks.get_mut, &mut table, name)
+         .and_then(|ptr| u32::try_from(ptr as usize - base).ok())
+         .unwrap_or(u32::MAX)
+   }))
+}
+
 /// Whether the cross-platform `ManaTheme` semantic engine is active and has at
 /// least one live UI-thread drain site.
 #[must_use]
