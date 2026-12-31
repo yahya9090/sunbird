@@ -1,0 +1,109 @@
+From 743b2464687fe2edec0b767145ff4cd6adafbcfb Mon Sep 17 00:00:00 2001
+From: yahya9090 <yahya9090@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 22:12:22 +0300
+Subject: [PATCH] runtime-desktop: recolor the scopes views keep when the theme
+ changes
+
+A call's tiles hold on to the theme scope they were drawn in and open it again
+later. After a theme change they went on with the table of the old one, so the
+outline around whoever talks kept the last palette's color. Every table of a
+scope now takes the new colors as the theme is applied.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/runtime-desktop/src/mana_theme.rs | 50 ++++++++++++++++++++----
+ 1 file changed, 42 insertions(+), 8 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
+index f6ca67d5..6b1657eb 100644
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -1500,6 +1500,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
+       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+       state.applied += 1;
+       sync_slider_track(&state);
++      refresh_scopes(hooks, &mut state);
+       let Some(base) = &state.base else {
+          return;
+       };
+@@ -1748,15 +1749,8 @@ fn scope_table(hooks: &Hooks, state: &mut ThemeState, base: &AlignedBuf) -> Opti
+    let at = match known {
+       Some(at) if state.scopes[at].made == state.applied => at,
+       _ => {
+-         let mode = detect_mode(hooks, base);
+-         let (table, _, hits, _) =
+-            build_active_colors(hooks, base, mode, state.active_spec.as_ref());
+          let at = known.unwrap_or_else(|| next_scope(state, base));
+-         let scope = &mut state.scopes[at];
+-         scope.shown ^= 1;
+-         scope.tables[scope.shown].copy_from_slice(&table.words);
+-         scope.themed = hits > 0;
+-         scope.made = state.applied;
++         make_scope(hooks, state, at);
+          at
+       },
+    };
+@@ -1766,6 +1760,29 @@ fn scope_table(hooks: &Hooks, state: &mut ThemeState, base: &AlignedBuf) -> Opti
+       .then(|| scope.tables[scope.shown].as_ptr().cast::<u8>())
+ }
+ 
++/// Colors the scope `at` in the theme now active.
++fn make_scope(hooks: &Hooks, state: &mut ThemeState, at: usize) {
++   let base = &state.scopes[at].base;
++   let mode = detect_mode(hooks, base);
++   let (table, _, hits, _) = build_active_colors(hooks, base, mode, state.active_spec.as_ref());
++   let scope = &mut state.scopes[at];
++   scope.shown ^= 1;
++   // Views keep a scope they were drawn in and open it again, a call's tiles
++   // for one, so the table they hold changes along.
++   for held in &mut scope.tables {
++      held.copy_from_slice(&table.words);
++   }
++   scope.themed = hits > 0;
++   scope.made = state.applied;
++}
++
++/// Colors every scope anew once the theme has changed. On the UI thread.
++fn refresh_scopes(hooks: &Hooks, state: &mut ThemeState) {
++   for at in 0..state.scopes.len() {
++      make_scope(hooks, state, at);
++   }
++}
++
+ /// Where the colors of a scope not seen before go, over the oldest ones once
+ /// there are [`SCOPE_TABLES`].
+ fn next_scope(state: &mut ThemeState, base: &AlignedBuf) -> usize {
+@@ -1893,6 +1910,7 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
+ 
+       state.applied += 1;
+       sync_slider_track(&state);
++      refresh_scopes(hooks, &mut state);
+       let base = state.base.as_ref().expect("just inserted or preserved");
+       let base_mode = base.base_mode;
+       let base_raw = base.raw.clone();
+@@ -2313,6 +2331,22 @@ pub(crate) mod tests {
+       patch_window_theme(&hooks, dark.as_mut_ptr());
+       assert!(!crate::elements::flush(ThemeMode::Dark), "already in effect");
+       assert!(repaints(), "a window's own mode");
++      set_css(":root { --background-base-low: #73c48b; }");
++      repaints();
++      let scope = super::AlignedBuf {
++         words: vec![0xFFFF_FFFF_FF00_0000, 0],
++         len:   COLORS,
++      };
++      let held = {
++         let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
++         super::scope_table(&hooks, &mut state, &scope).expect("a themed scope")
++      };
++      // SAFETY: a scope's tables stay where they are.
++      let first = || unsafe { held.cast::<u32>().read() };
++      assert_eq!(first(), 0x73C4_8BFF);
++      set_css(":root { --background-base-low: #ffffff; }");
++      repaints();
++      assert_eq!(first(), 0xFFFF_FFFF, "a scope a view kept follows the theme");
+       STATE.lock().unwrap_or_else(PoisonError::into_inner).base = None;
+       assert!(!set_css(""));
+       reset_for_test();
+-- 
+2.98.0
+
