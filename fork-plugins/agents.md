@@ -54,6 +54,6 @@ only stores state: Quickshell shows its controls.
 ## Open
 - Material 3 Expressive switches and sliders: colors are done, geometry is not.
 - An element picker easier than DevTools' Elements tab.
-- VolumeBooster above 200%, FileUpload (#995), ForceOwnerCrown (#940), LimitlessScreenshare,
+- VolumeBooster above 200%, FileUpload (#995), LimitlessScreenshare,
   ExpressionManager. MusicRichPresence is skipped on purpose.
 - Memory use (700-850 MB): not measured per component yet.

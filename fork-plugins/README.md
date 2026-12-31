@@ -8,6 +8,7 @@ Copy any file into `~/.local/share/discord-phoenix/sunbird/plugins/` or install 
 - `better-ban-reasons.js` — `/ban` and a "Ban with reason…" user menu row, with preset reasons + `X-Audit-Log-Reason`
 - `fix-file-extensions.js` — rewrites `.jfif`/`.jpe`/`*_large` on `POST /channels/*/attachments`
 - `fix-images-quality.js` — upgrades `media.discordapp.net` → `cdn.discordapp.com`
+- `force-owner-crown.js` — the owner crown in servers where Discord hides it; needs no native hook
 - `github-repos.js` — `/github <username>` repo lookup
 - `jump-to.js` — `/jumpto first | last | <messageId|link>`, jumps in the running client
 - `last-active.js` — ported from PR `#572` (closed/abandoned batch)
@@ -29,7 +30,6 @@ Copy any file into `~/.local/share/discord-phoenix/sunbird/plugins/` or install 
 
 ## Not yet ported (require native Linux hooks / binary locators or rebase)
 - `VolumeBooster` above 200% (PR `#762`, Windows-only; see `VOLUME_BOOSTER_NOTES.md`)
-- `ForceOwnerCrown` (PR `#940`, Windows x64 locator)
 - `FileUpload` (PR `#995`, 59-file stale PR needing rebase)
 - `CustomRPC` (`custom-rpc.py` stands in); `MusicRichPresence` (PR `#780`) is skipped on purpose
 - `LimitlessScreenshare` (partially covered by `stream-codec-selector`)
