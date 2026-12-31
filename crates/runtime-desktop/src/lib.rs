@@ -70,6 +70,8 @@ mod folder_icons;
 mod folder_toggle;
 #[cfg(x86_desktop)] mod folds;
 mod forward;
+#[cfg(target_os = "linux")]
+mod ii_discord_voice;
 mod frames;
 mod gateway_send;
 mod gif_menu;
@@ -634,6 +636,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("user_settings", || user_settings::install(&ix));
    #[cfg(any(x86_desktop, target_os = "macos"))]
    feature("voice", || voice::install(&ix));
+   #[cfg(target_os = "linux")]
+   ii_discord_voice::start();
    #[cfg(all(windows, x86_desktop))]
    feature("go_live_controls", || stream_source::install(&ix));
    #[cfg(any(x86_desktop, target_os = "macos"))]
