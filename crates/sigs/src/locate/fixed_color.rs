@@ -36,6 +36,10 @@ pub struct FixedColor {
    pub color:      usize,
    /// Where the saturation it applies sits, an `f32` that ends the table.
    pub saturation: usize,
+   /// `fn(rgba: u32, saturation: f32) -> u32`, which the method ends in. A few
+   /// views, sliders among them, call it with the table's saturation
+   /// themselves.
+   pub saturate:   Option<usize>,
 }
 
 pub fn fixed_color(ix: &Index<'_>) -> Found<FixedColor> {
@@ -57,7 +61,19 @@ pub fn fixed_color(ix: &Index<'_>) -> Found<FixedColor> {
    let saturation = saturation(ix, &ix.func(color)?)
       .ok_or("the blurple's method does not open with the saturation")?;
    Abi::plain(&[Ptr, Scalar]).check(ix, "fixed color", color)?;
-   Ok(FixedColor { color, saturation })
+   let saturate = <[usize; 1]>::try_from(ix.func(color)?.calls())
+      .ok()
+      .map(|[saturate]| saturate)
+      .filter(|&saturate| {
+         Abi::plain(&[Scalar])
+            .check(ix, "saturate", saturate)
+            .is_ok()
+      });
+   Ok(FixedColor {
+      color,
+      saturation,
+      saturate,
+   })
 }
 
 /// What a call's round button is drawn with: its fill, icon and hover fill,

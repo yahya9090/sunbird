@@ -1006,7 +1006,9 @@ pub const LOCATORS: &[Locator] = &[
          use phoenix_hook::image::Format;
          if redraw_desktop(ix) && ix.image.format == Format::Elf {
             let found = fixed_color::fixed_color(ix)?;
-            hookable(ix, found.color).map(|entry| format!("{found:x?}, {entry}"))
+            let saturate = found.saturate.ok_or("no function of its own saturates")?;
+            let saturate = hookable(ix, saturate)?;
+            hookable(ix, found.color).map(|entry| format!("{found:x?}, {entry}, {saturate}"))
          } else {
             Ok("unsupported desktop target".to_owned())
          }
@@ -2011,8 +2013,9 @@ pub const LOCATORS: &[Locator] = &[
                None => return Err("no function raises the theme's version".to_owned()),
             };
             Ok(format!(
-               "set_global {}, pool {:#x}, pool_set {}, raise_version {}, sync {:#x}, drop {:#x}, \
-                size {:#x}, get_mut {:#x}, colors {:#x}, {:x?}, gradient {:x?}",
+               "set_global {}, pool {:#x}, pool_set {}, raise_version {}, scope_push {}, \
+                sync {:#x}, drop {:#x}, size {:#x}, get_mut {:#x}, colors {:#x}, {:x?}, \
+                gradient {:x?}",
                hookable(ix, found.set_global)?,
                found.sync_pool,
                match found.pool_set {
@@ -2020,6 +2023,10 @@ pub const LOCATORS: &[Locator] = &[
                   None => "none".to_owned(),
                },
                raise_version,
+               match found.scope_push {
+                  Some(scope_push) => hookable(ix, scope_push)?,
+                  None => "none".to_owned(),
+               },
                found.sync_theme,
                found.drop_in_place,
                found.size,

@@ -77,6 +77,9 @@ fn look() {
             log::warn!("voice boost: {err}");
             FAILED.store(true, Ordering::Release);
          }
+         // Looking read all of the library, most of which never runs.
+         #[cfg(target_os = "linux")]
+         crate::trim::library(LIBRARY);
          return;
       }
       thread::sleep(LOOK);

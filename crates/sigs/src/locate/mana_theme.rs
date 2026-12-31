@@ -82,6 +82,10 @@ pub struct ManaTheme {
    /// lists keep the rows they built and build one again only once this or the
    /// row's own data changed.
    pub raise_version: Option<usize>,
+   /// `fn(theme: ManaTheme, cx: &mut App) -> usize`, making `theme` the one
+   /// everything draws with until a scope ends, and returning how many scopes
+   /// were open. Discord draws calls and media in its dark theme this way.
+   pub scope_push:    Option<usize>,
    /// `core::ptr::drop_in_place::<ManaTheme>` from the `dyn Any` vtable.
    pub drop_in_place: usize,
    /// `size_of::<ManaTheme>()` read from the `dyn Any` vtable.
@@ -163,6 +167,7 @@ fn from_global(ix: &Index<'_>, global: Func<'_>, readers: &[usize]) -> Found<Man
    let pool_set = locate_pool_set(ix, set_global, sync_pool, &eqs).ok();
    let raise_version = pool_set
       .and_then(|pool_set| locate_raise_version(ix, sync_pool, pool_set).ok());
+   let scope_push = locate_scope_push(ix, drop_in_place, size).ok();
    let gradient = gradient_at(ix, sync_pool, gradient_tag, gradient_none)
       .and_then(|at| gradient_fields(ix, at, size));
    Ok(ManaTheme {
@@ -171,6 +176,7 @@ fn from_global(ix: &Index<'_>, global: Func<'_>, readers: &[usize]) -> Found<Man
       sync_theme,
       pool_set,
       raise_version,
+      scope_push,
       drop_in_place,
       size,
       get_mut,
@@ -1041,6 +1047,33 @@ fn locate_pool_set(
          .is_ok_and(|cf| cf.calls().iter().any(|call| eqs.contains(call)))
    });
    one("ManaTheme pool_set", &callees)
+}
+
+/// Locates the function opening a theme scope: the one owning a `ManaTheme`
+/// that copies it whole and then copies it together with the theme it covers,
+/// which is one entry of the scopes.
+fn locate_scope_push(ix: &Index<'_>, drop_in_place: usize, size: usize) -> Found<usize> {
+   let mut owners = ix
+      .func(drop_in_place)?
+      .callers()
+      .into_iter()
+      .collect::<Vec<_>>();
+   owners.sort_unstable_by_key(|func| func.start);
+   owners.dedup_by_key(|func| func.start);
+   let pushes = owners
+      .into_iter()
+      .filter(|func| {
+         let steps = func.steps();
+         let copies = |bytes: usize| {
+            steps
+               .iter()
+               .any(|step| matches!(step.op, Op::Imm { value, .. } if value == bytes as u64))
+         };
+         copies(size) && copies(size * 2)
+      })
+      .map(|func| func.start)
+      .collect::<Vec<_>>();
+   one("theme scope push", &pushes)
 }
 
 /// Locates the function raising the theme's version, which both the pool's

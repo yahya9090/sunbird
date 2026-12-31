@@ -71,9 +71,13 @@ use serde_json::Value;
 /// pointers so GPUI's `PartialEq` invalidates cached views while total memory
 /// stays strictly bounded.
 const COLOR_RING_SLOTS: usize = 8;
+/// How many different tables theme scopes are themed for. Discord ships four
+/// themes, and a scope can raise their contrast.
+const SCOPE_TABLES: usize = 16;
 
 type SetGlobalFn = unsafe extern "C" fn(*mut c_void, *mut u8);
 type PoolSetFn = unsafe extern "C" fn(usize, *mut u8, *mut c_void);
+type ScopePushFn = unsafe extern "C" fn(*mut u8, *mut c_void) -> usize;
 type SyncPoolFn = unsafe extern "C" fn(*const c_void, *mut c_void) -> bool;
 type SyncThemeFn = unsafe extern "C" fn(*mut c_void);
 #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -111,6 +115,8 @@ static ORIG_SET_GLOBAL: AtomicUsize = AtomicUsize::new(0);
 static HOOKS: OnceLock<Hooks> = OnceLock::new();
 /// `pool_set`'s trampoline, published like [`ORIG_SET_GLOBAL`].
 static ORIG_POOL_SET: AtomicUsize = AtomicUsize::new(0);
+/// `scope_push`'s trampoline, published like [`ORIG_SET_GLOBAL`].
+static ORIG_SCOPE_PUSH: AtomicUsize = AtomicUsize::new(0);
 static PENDING_APPLY: AtomicBool = AtomicBool::new(false);
 /// The color Discord's own gradient shows where the user area floats, packed
 /// as `0xRRGGBBAA << 32 | share`, `0` for none. A Sunbird theme clears the
@@ -265,6 +271,19 @@ struct BaseSnapshot {
    orig_static_colors_ptr: Option<usize>,
 }
 
+/// Discord's colors in a theme scope, and Sunbird's for them.
+struct ScopeColors {
+   base:   AlignedBuf,
+   /// Handed to Discord via tag 0, so neither ever moves or goes. They take
+   /// turns, as `color_ring`'s do, so a view sees that its colors changed.
+   tables: [Box<[u64]>; 2],
+   shown:  usize,
+   /// Whether the theme changes any of them.
+   themed: bool,
+   /// `ThemeState::applied` when `tables[shown]` was made.
+   made:   u64,
+}
+
 struct ThemeState {
    home:              Option<PathBuf>,
    config:            ThemeConfig,
@@ -285,6 +304,12 @@ struct ThemeState {
    /// handed to Discord via tag 0. Slots are allocated once and never move.
    color_ring:          Vec<Box<[u64]>>,
    ring_next:           usize,
+   /// The theme scopes' colors. Discord opens scopes while it draws, from a few
+   /// tables, so each is themed once.
+   scopes:              Vec<ScopeColors>,
+   scope_next:          usize,
+   /// How often the UI thread applied a theme.
+   applied:             u64,
    /// Last `--radius-scale` bit pattern flushed on the UI thread, so
    /// radius-only edits still trigger a GPUI window refresh.
    flushed_radius_bits: u32,
@@ -306,6 +331,9 @@ impl Default for ThemeState {
          active_mode:         ThemeMode::Dark,
          color_ring:          Vec::new(),
          ring_next:           0,
+         scopes:              Vec::new(),
+         scope_next:          0,
+         applied:             0,
          flushed_radius_bits: f32::NAN.to_bits(),
          repaint:             false,
       }
@@ -483,6 +511,19 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
             "mana theme: no window theme pool setter, windows with their own theme keep Discord's \
              colors"
          );
+      },
+   }
+   match found.scope_push {
+      // SAFETY: runs during `prepare` like the `set_global` hook, and
+      // `scope_push_detour` matches `scope_push`'s signature.
+      Some(scope_push) => {
+         match unsafe { image.hook_entry(scope_push, scope_push_detour as *const () as usize) } {
+            Ok(trampoline) => ORIG_SCOPE_PUSH.store(trampoline, Ordering::Release),
+            Err(err) => log::warn!("mana theme scope_push: {err}"),
+         }
+      },
+      None => {
+         log::warn!("mana theme: no theme scopes, calls and media keep Discord's colors");
       },
    }
    #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -1245,6 +1286,8 @@ fn store_palette_cache(pal: SunbirdPalette) {
 }
 
 fn refresh_palette_cache(hooks: &Hooks, colors: &AlignedBuf) {
+   #[cfg(all(target_os = "linux", x86_desktop))]
+   crate::fixed_colors::publish(colors.as_bytes());
    let fallback = SunbirdPalette::default();
    let mut table = colors.clone();
    let mut pick = |names: &[&str], default: Color| -> Color {
@@ -1444,6 +1487,7 @@ pub unsafe fn flush_pending(app: *mut c_void) {
 fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
    let built = {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+      state.applied += 1;
       let Some(base) = &state.base else {
          return;
       };
@@ -1625,6 +1669,111 @@ fn patch_window_theme(hooks: &Hooks, theme: *mut u8) {
    unsafe { std::ptr::copy_nonoverlapping(patched.as_bytes().as_ptr(), theme, hooks.size) };
 }
 
+/// Discord draws calls, media and a few menus in a theme of their own, its dark
+/// one whatever the app shows, which it opens here around them.
+unsafe extern "C" fn scope_push_detour(theme: *mut u8, app: *mut c_void) -> usize {
+   let mut orig = ORIG_SCOPE_PUSH.load(Ordering::Acquire);
+   while orig == 0 {
+      std::thread::yield_now();
+      orig = ORIG_SCOPE_PUSH.load(Ordering::Acquire);
+   }
+   if SUNBIRD_THEMED.load(Ordering::Relaxed)
+      && let Some(hooks) = HOOKS.get()
+      && !theme.is_null()
+      && std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+         patch_scope_theme(hooks, theme);
+      }))
+      .is_err()
+   {
+      log::error!("mana theme: panic inside scope_push_detour");
+   }
+   // SAFETY: `orig` is `scope_push`'s trampoline, given Discord's arguments
+   // with `theme` still an owned `ManaTheme`.
+   unsafe { std::mem::transmute::<usize, ScopePushFn>(orig)(theme, app) }
+}
+
+/// Points the owned `ManaTheme` at `theme` to Sunbird's colors for the ones it
+/// has.
+fn patch_scope_theme(hooks: &Hooks, theme: *mut u8) {
+   // SAFETY: `scope_push` takes an owned `hooks.size`-byte `ManaTheme` by
+   // pointer.
+   let incoming = unsafe { std::slice::from_raw_parts(theme, hooks.size) };
+   if !valid_theme_ref(hooks, incoming) {
+      return;
+   }
+   let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+   // A scope around a copy of the app's theme has Sunbird's colors already.
+   if is_own_color_ptr(hooks, &state, incoming) {
+      return;
+   }
+   let Some(colors) = read_semantic_colors(hooks, incoming) else {
+      return;
+   };
+   let Some(table) = scope_table(hooks, &mut state, &colors) else {
+      return;
+   };
+   drop(state);
+   let mut snapshot = snapshot_base_raw(hooks, incoming);
+   let patched = with_color_table(hooks, &snapshot, table);
+   // SAFETY: as in `patch_window_theme`: `snapshot` owns its own counts, and
+   // `patched` shares none of `theme`'s fields.
+   unsafe {
+      (hooks.drop_in_place)(snapshot.as_mut_ptr());
+      (hooks.drop_in_place)(theme);
+   }
+   // SAFETY: `theme` has `hooks.size` writable bytes, now dropped, and
+   // `patched` is an owned `ManaTheme` of that size moved into it.
+   unsafe { std::ptr::copy_nonoverlapping(patched.as_bytes().as_ptr(), theme, hooks.size) };
+}
+
+/// Sunbird's table for a scope whose own colors are `base`, or `None` where the
+/// theme changes none of them.
+fn scope_table(hooks: &Hooks, state: &mut ThemeState, base: &AlignedBuf) -> Option<*const u8> {
+   let known = state
+      .scopes
+      .iter()
+      .position(|scope| scope.base.as_bytes() == base.as_bytes());
+   let at = match known {
+      Some(at) if state.scopes[at].made == state.applied => at,
+      _ => {
+         let mode = detect_mode(hooks, base);
+         let (table, _, hits, _) =
+            build_active_colors(hooks, base, mode, state.active_spec.as_ref());
+         let at = known.unwrap_or_else(|| next_scope(state, base));
+         let scope = &mut state.scopes[at];
+         scope.shown ^= 1;
+         scope.tables[scope.shown].copy_from_slice(&table.words);
+         scope.themed = hits > 0;
+         scope.made = state.applied;
+         at
+      },
+   };
+   let scope = &state.scopes[at];
+   scope
+      .themed
+      .then(|| scope.tables[scope.shown].as_ptr().cast::<u8>())
+}
+
+/// Where the colors of a scope not seen before go, over the oldest ones once
+/// there are [`SCOPE_TABLES`].
+fn next_scope(state: &mut ThemeState, base: &AlignedBuf) -> usize {
+   let at = state.scope_next;
+   state.scope_next = (at + 1) % SCOPE_TABLES;
+   if let Some(scope) = state.scopes.get_mut(at) {
+      scope.base.clone_from(base);
+   } else {
+      let table = || base.words.clone().into_boxed_slice();
+      state.scopes.push(ScopeColors {
+         base:   base.clone(),
+         tables: [table(), table()],
+         shown:  0,
+         themed: false,
+         made:   0,
+      });
+   }
+   at
+}
+
 fn valid_theme_ref(hooks: &Hooks, incoming: &[u8]) -> bool {
    let tag = read_u64(incoming, hooks.layout.theme_ref);
    match tag {
@@ -1648,6 +1797,12 @@ fn is_own_color_ptr(hooks: &Hooks, state: &ThemeState, incoming: &[u8]) -> bool 
       || state
          .color_ring
          .iter()
+         .chain(
+            state
+               .scopes
+               .iter()
+               .flat_map(|scope| &scope.tables),
+         )
          .any(|slot| slot.as_ptr().cast::<u8>() as usize == ptr)
 }
 
@@ -1724,6 +1879,7 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
             .map(|b| b.raw)
       };
 
+      state.applied += 1;
       let base = state.base.as_ref().expect("just inserted or preserved");
       let base_mode = base.base_mode;
       let base_raw = base.raw.clone();
@@ -1893,8 +2049,14 @@ fn make_patched_theme(
    base_raw: &AlignedBuf,
    colors: &AlignedBuf,
 ) -> AlignedBuf {
-   let mut patched = clone_base_raw(hooks, base_raw);
    let published = publish_color_table(state, colors);
+   with_color_table(hooks, base_raw, published)
+}
+
+/// Clones `base_raw` with balanced `ThemeRef` refcounts, no `pre_filter`, and
+/// the colors at `published`, which outlive it, as tag 0.
+fn with_color_table(hooks: &Hooks, base_raw: &AlignedBuf, published: *const u8) -> AlignedBuf {
+   let mut patched = clone_base_raw(hooks, base_raw);
    let bytes = patched.as_bytes_mut();
    write_u64(bytes, hooks.layout.colors_ref, 0);
    write_usize(bytes, hooks.layout.colors_ref + 8, published as usize);
@@ -2030,6 +2192,7 @@ pub(crate) mod tests {
       flush_pending_inner,
       handle_set_global,
       layout_within_bounds,
+      patch_scope_theme,
       load_persisted,
       patch_window_theme,
       pick_theme_param,
@@ -2221,6 +2384,34 @@ pub(crate) mod tests {
       };
       assert_ne!(text, 0xFFFF_FFFF, "the theme's token is written");
       assert_eq!(tail, TAIL, "the unnamed tail is Discord's");
+
+      // The same colors in a scope Discord opens while drawing.
+      let scope = || {
+         let mut theme = AlignedBuf {
+            words: words.to_vec(),
+            len:   hooks.size,
+         };
+         patch_scope_theme(&hooks, theme.as_mut_ptr());
+         theme.words[3] as *const u32
+      };
+      let first = scope();
+      assert_ne!(first, table.as_ptr(), "a scope is themed too");
+      // SAFETY: a scope's table of at least `COLORS` bytes, which `STATE` keeps.
+      assert_eq!(unsafe { first.add(1).read() }, text);
+      assert_eq!(scope(), first, "and only once");
+      let mut own = AlignedBuf {
+         words: words.to_vec(),
+         len:   hooks.size,
+      };
+      own.words[3] = first as u64;
+      patch_scope_theme(&hooks, own.as_mut_ptr());
+      assert_eq!(own.words[3], first as u64, "a scope in a scope stays");
+      assert!(set_css(":root { --text-default: #00ff00; }"));
+      flush_pending_inner(&hooks, std::ptr::null_mut());
+      let second = scope();
+      assert_ne!(second, first, "another theme is another table");
+      // SAFETY: as above.
+      assert_ne!(unsafe { second.add(1).read() }, text);
       STATE.lock().unwrap_or_else(PoisonError::into_inner).base = None;
       assert!(!set_css(""));
       reset_for_test();

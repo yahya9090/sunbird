@@ -2,7 +2,9 @@
 //! under the pointer, for one, turns `#5865F2` whatever the theme sets. Every
 //! view asks one method of the color table for them
 //! ([`phoenix_sigs::locate::fixed_color`]), so while a theme is on, that method
-//! answers for the brand and status colors with the token they stand for.
+//! answers for the brand and status colors with the token they stand for. A few
+//! views, such as sliders, pass the table's saturation to the function it ends
+//! in themselves, which gets the same answers from the theme showing.
 
 use std::sync::atomic::{
    AtomicU32,
@@ -40,7 +42,10 @@ const UNSET: u32 = u32::MAX;
 
 /// Where each of [`TOKENS`] sits in the color table.
 static OFFSETS: [AtomicU32; TOKENS.len()] = [const { AtomicU32::new(UNSET) }; TOKENS.len()];
+/// What each of [`TOKENS`] is in the theme showing.
+static SHOWING: [AtomicU32; TOKENS.len()] = [const { AtomicU32::new(0) }; TOKENS.len()];
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+static ORIGINAL_SATURATE: AtomicUsize = AtomicUsize::new(0);
 /// Where the last request for the brand came from.
 static BRAND_FROM: AtomicUsize = AtomicUsize::new(0);
 
@@ -75,6 +80,32 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
       ORIGINAL.store(original, Ordering::Release);
       log::info!("fixed colors: hooked @ {:#x}", found.color);
    }
+   let Some(saturate) = found.saturate else {
+      log::warn!("fixed colors: sliders keep Discord's");
+      return;
+   };
+   // SAFETY: as above.
+   let original = unsafe {
+      crate::hook::<usize>(
+         image,
+         saturate,
+         saturate_shim as *const () as usize,
+         "fixed colors, saturated",
+      )
+   };
+   if let Some(original) = original {
+      ORIGINAL_SATURATE.store(original, Ordering::Release);
+   }
+}
+
+/// Takes the stand-ins from `table`, the theme showing.
+pub fn publish(table: &[u8]) {
+   for (slot, offset) in SHOWING.iter().zip(&OFFSETS) {
+      let at = offset.load(Ordering::Relaxed) as usize;
+      if let Some(word) = table.get(at..).and_then(<[u8]>::first_chunk) {
+         slot.store(u32::from_le_bytes(*word), Ordering::Relaxed);
+      }
+   }
 }
 
 /// Hands [`color`] the address its caller goes on from, too.
@@ -85,6 +116,39 @@ extern "C" fn shim() {
       "jmp {color}",
       color = sym color,
    );
+}
+
+/// Hands [`saturate`] the address its caller goes on from, too.
+#[unsafe(naked)]
+extern "C" fn saturate_shim() {
+   core::arch::naked_asm!(
+      "mov rsi, qword ptr [rsp]",
+      "jmp {saturate}",
+      saturate = sym saturate,
+   );
+}
+
+/// The function the method ends in, with `from` as the address of the call it
+/// answers. The theme's own colors are saturated by the time they show.
+unsafe extern "C" fn saturate(rgba: u32, saturation: f32, from: usize) -> u32 {
+   if crate::mana_theme::themed()
+      && let Some(token) = stand_in(rgba, from)
+      && let Some(slot) = SHOWING.get(token)
+      && let themed = slot.load(Ordering::Relaxed)
+      && themed != 0
+   {
+      return fade(themed, rgba);
+   }
+   let original = ORIGINAL_SATURATE.load(Ordering::Acquire);
+   if original == 0 {
+      return rgba;
+   }
+   // SAFETY: the trampoline runs the function, with the caller's own arguments.
+   unsafe {
+      std::mem::transmute::<usize, unsafe extern "C" fn(u32, f32) -> u32>(original)(
+         rgba, saturation,
+      )
+   }
 }
 
 /// The method, with `from` as the address of the call it answers.

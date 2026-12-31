@@ -1,14 +1,22 @@
-//! Hands the pages of Discord's executable that only the locators read back to
-//! the system.
+//! Hands memory that only Sunbird's start needed back to the system: the pages
+//! of Discord's files that only the locators read, and what is free in the heap.
 //!
 //! Locating reads most of a file of several hundred MB, and those pages stay in
 //! memory although Discord runs little of it. They are clean copies of the
 //! file, so the kernel drops them and reads back what Discord touches. A page
 //! Sunbird or the dynamic linker changed is swapped out instead, never lost.
+//!
+//! glibc keeps what a program frees, in a heap for every few threads. Compiling
+//! plugins and indexing the executable free a lot of it at once, and so does
+//! Discord with every large server, so the heaps are trimmed from then on.
 
 use std::{
+   ffi::OsStr,
    ops::Range,
-   path::Path,
+   path::{
+      Path,
+      PathBuf,
+   },
    thread,
    time::Duration,
 };
@@ -16,24 +24,59 @@ use std::{
 /// Late enough for Discord's start and for plugins' native libraries, which
 /// read the executable again.
 const AFTER: Duration = Duration::from_secs(60);
+/// By then the account is loaded, and what drawing it for the first time read
+/// goes too. Not again later: Discord would only wait for its own code.
+const AGAIN: Duration = Duration::from_secs(4 * 60);
+const HEAPS_EVERY: Duration = Duration::from_secs(10 * 60);
+/// The files read whole, besides the executable: the audio library, for
+/// `voice_boost`, and Sunbird, whose bundled plugins are compiled once.
+const LIBRARIES: [&str; 2] = ["libdiscord_media_core.so", "libphoenix.so"];
 
 pub fn start() {
    let _ = thread::Builder::new()
       .name("sunbird-trim".to_owned())
       .spawn(|| {
-         thread::sleep(AFTER);
-         let Ok(exe) = std::env::current_exe() else {
-            return;
-         };
-         let before = resident();
-         let failed = trim(&exe);
-         let after = resident();
-         log::info!(
-            "trim: {} MB resident, {} MB before, {failed} ranges refused",
-            after >> 20,
-            before >> 20,
-         );
+         for after in [AFTER, AGAIN] {
+            thread::sleep(after);
+            let before = resident();
+            trim_heaps();
+            let failed = std::env::current_exe().map_or(0, |exe| trim(&exe))
+               + LIBRARIES.into_iter().map(library).sum::<usize>();
+            let after = resident();
+            log::info!(
+               "trim: {} MB resident, {} MB before, {failed} ranges refused",
+               after >> 20,
+               before >> 20,
+            );
+         }
+         loop {
+            thread::sleep(HEAPS_EVERY);
+            trim_heaps();
+         }
       });
+}
+
+/// Returns the free pages of every heap to the system.
+fn trim_heaps() {
+   #[cfg(target_env = "gnu")]
+   // SAFETY: takes each heap's own lock, as `free` does.
+   unsafe {
+      libc::malloc_trim(0);
+   }
+}
+
+/// Pages out the loaded library called `name`, as [`trim`] does, and returns
+/// how many ranges the kernel refused.
+pub fn library(name: &str) -> usize {
+   let mut files = std::fs::read_to_string("/proc/self/maps")
+      .unwrap_or_default()
+      .lines()
+      .filter_map(|line| line.find('/').map(|at| PathBuf::from(&line[at..])))
+      .filter(|path| path.file_name() == Some(OsStr::new(name)))
+      .collect::<Vec<_>>();
+   files.sort_unstable();
+   files.dedup();
+   files.iter().map(|file| trim(file)).sum()
 }
 
 /// Pages out every mapping of `file` that is not writable, and returns how many
