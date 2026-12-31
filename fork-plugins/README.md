@@ -31,6 +31,7 @@ Copy any file into `~/.local/share/discord-phoenix/sunbird/plugins/` or install 
 - `0020` — the always-trust and volume-booster plugins (200% on the slider plays up to 10x) and their tweaks
 - `0021` — calls (buttons, speaking outline) and sliders follow the theme; the trim also covers the audio library, Sunbird and the heaps
 - `0022` — `--slider-track-size` and `::thumb` for sliders, muted call buttons in the active colors, bounded heaps and a trim while idle
+- `0023` — call buttons filled at rest; white stays white where one call draws brand and white
 
 ## Patches for sunbird-tools/plugins (`fork-plugins/plugins-repo/*.patch`)
 - `0001-mention-avatars-linux.patch` — Linux x86_64 port. Its native library is an asset of the

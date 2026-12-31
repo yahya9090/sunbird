@@ -1,0 +1,56 @@
+From c4ada4da5d430b95829cf72f66633645a5f3219e Mon Sep 17 00:00:00 2001
+From: yahya9090 <yahya9090@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 22:03:15 +0300
+Subject: [PATCH] runtime-desktop: fill a call's buttons at rest
+
+Only the half of a split button under the pointer had a fill, so the pair fell
+apart. A view that asks for the brand color and for white through one shared
+call no longer gets the text color of the brand's fills for that white.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/runtime-desktop/src/call_button_colors.rs | 4 +++-
+ crates/runtime-desktop/src/fixed_colors.rs       | 5 ++++-
+ 2 files changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/call_button_colors.rs b/crates/runtime-desktop/src/call_button_colors.rs
+index 66608cbb..00b4ce74 100644
+--- a/crates/runtime-desktop/src/call_button_colors.rs
++++ b/crates/runtime-desktop/src/call_button_colors.rs
+@@ -187,7 +187,9 @@ unsafe extern "C" fn detour(out: *mut Colors, kind: u8, theme: *const ThemeRef)
+                .read_unaligned()
+          };
+          out.write(Colors {
+-            filled: u32::from(kind != Kind::Clear),
++            // Also at rest: only the half of a split button under the pointer
++            // would get a fill.
++            filled: 1,
+             fill:   token(fill),
+             icon:   token(icon),
+             hover:  token(hover),
+diff --git a/crates/runtime-desktop/src/fixed_colors.rs b/crates/runtime-desktop/src/fixed_colors.rs
+index 50a0138a..64d2b278 100644
+--- a/crates/runtime-desktop/src/fixed_colors.rs
++++ b/crates/runtime-desktop/src/fixed_colors.rs
+@@ -180,7 +180,9 @@ unsafe extern "C" fn color(colors: *const u8, rgba: u32, from: usize) -> u32 {
+ fn stand_in(rgba: u32, from: usize) -> Option<usize> {
+    if rgba == WHITE {
+       let brand = BRAND_FROM.load(Ordering::Relaxed);
+-      return (brand != 0 && from.wrapping_sub(brand) < PAIR_REACH).then_some(ON_BRAND);
++      // A call that asks for both, one after the other, says nothing of a pair.
++      let after = from.wrapping_sub(brand);
++      return (brand != 0 && (1..PAIR_REACH).contains(&after)).then_some(ON_BRAND);
+    }
+    let token = token(rgba >> 8)?;
+    if token <= BRAND_ACTIVE {
+@@ -224,6 +226,7 @@ mod tests {
+       assert_eq!(stand_in(0x5865_F2FF, 0x1000), Some(BRAND));
+       assert_eq!(stand_in(WHITE, 0x1010), Some(ON_BRAND));
+       assert_eq!(stand_in(WHITE, 0x0FF0), None);
++      assert_eq!(stand_in(WHITE, 0x1000), None, "the same call");
+       assert_eq!(stand_in(WHITE, 0x2000), None);
+       assert_eq!(stand_in(0x1234_56FF, 0x1010), None);
+    }
+-- 
+2.98.0
+
