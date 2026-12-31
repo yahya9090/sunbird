@@ -178,6 +178,8 @@ mod views;
 mod trim;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod voice;
+#[cfg(all(x86_desktop, target_os = "linux"))]
+mod voice_boost;
 #[cfg(any(x86_desktop, arm64_desktop))]
 mod voice_join;
 #[cfg(all(target_os = "linux", x86_desktop))]
@@ -1601,7 +1603,10 @@ impl Platform for Desktop {
          Tweak::YoutubeEmbedAds => Hold::YoutubeEmbedAds,
          Tweak::YoutubeEmbedUnblock => Hold::YoutubeEmbedUnblock,
          Tweak::AnimateImages => Hold::AnimateImages,
+         Tweak::TrustLinks => Hold::TrustLinks,
+         Tweak::TrustFiles => Hold::TrustFiles,
          Tweak::SpotifyEmbedVolume(percent) => Hold::SpotifyEmbedVolume(percent),
+         Tweak::VoiceBoost(percent) => Hold::VoiceBoost(percent),
       };
       holds::take(plugin, hold)
          .map(Holding::Tweak)

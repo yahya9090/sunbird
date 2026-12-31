@@ -154,7 +154,10 @@ impl TryFrom<Tweak> for MobileTweak {
          | Tweak::VoiceMessageWave
          | Tweak::YoutubeEmbedUnblock
          | Tweak::AnimateImages
-         | Tweak::SpotifyEmbedVolume(_) => Err(UiRefusal::NotOnThisPlatform),
+         | Tweak::TrustLinks
+         | Tweak::TrustFiles
+         | Tweak::SpotifyEmbedVolume(_)
+         | Tweak::VoiceBoost(_) => Err(UiRefusal::NotOnThisPlatform),
       }
    }
 }
@@ -187,6 +190,8 @@ impl Tweak {
          | Self::YoutubeEmbedAds
          | Self::YoutubeEmbedUnblock
          | Self::AnimateImages
+         | Self::TrustLinks
+         | Self::TrustFiles
          | Self::SpotifyEmbedVolume(_)
             if arch != "x86_64" || !matches!(os, "windows" | "linux") =>
          {
@@ -209,6 +214,10 @@ impl Tweak {
          Self::QuickReactions(count) if !(1..=Self::MAX_QUICK_REACTIONS).contains(&count) => {
             Err(UiRefusal::Failed)
          },
+         Self::VoiceBoost(_) if arch != "x86_64" || os != "linux" => {
+            Err(UiRefusal::NotOnThisPlatform)
+         },
+         Self::VoiceBoost(percent) if !(200..=1000).contains(&percent) => Err(UiRefusal::Failed),
          Self::SoundVolume(percent) | Self::SpotifyEmbedVolume(percent) if percent > 100 => {
             Err(UiRefusal::Failed)
          },

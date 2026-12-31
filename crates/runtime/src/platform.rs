@@ -268,9 +268,17 @@ pub enum Tweak {
    /// Avatars, server icons and banners that can move always do, not only under
    /// the pointer. x86-64 Windows and Linux only.
    AnimateImages,
+   /// Links open without the "Leaving Discord" question. x86-64 Windows and
+   /// Linux only.
+   TrustLinks,
+   /// Files that can run code download without a question. x86-64 Windows and
+   /// Linux only.
+   TrustFiles,
    /// Spotify embeds play at this percentage of their volume. x86-64 Windows and
    /// Linux only.
    SpotifyEmbedVolume(u8),
+   /// A person at 200% in a call plays at this percentage. x86-64 Linux only.
+   VoiceBoost(u16),
    /// Away this many minutes without input, Discord goes idle; 0 never.
    IdleTimeout(u16),
    /// The bars of a voice message that plays are as tall as each pitch is loud.
@@ -361,6 +369,7 @@ const SOUND_VOLUME: &str = "sound-volume-";
 const SILENCE_ALERT: &str = "silence-alert-";
 const IDLE_TIMEOUT: &str = "idle-timeout-";
 const SPOTIFY_EMBED_VOLUME: &str = "spotify-embed-volume-";
+const VOICE_BOOST: &str = "voice-boost-";
 
 /// The names wasm plugins take tweaks by, in `tweaks.take`.
 impl FromStr for Tweak {
@@ -392,6 +401,8 @@ impl FromStr for Tweak {
          "youtube-embed-ads" => Self::YoutubeEmbedAds,
          "youtube-embed-unblock" => Self::YoutubeEmbedUnblock,
          "animate-images" => Self::AnimateImages,
+         "trust-links" => Self::TrustLinks,
+         "trust-files" => Self::TrustFiles,
          "wheel-line-height" => Self::WheelLineHeight,
          "middle-click-autoscroll" => Self::MiddleClickAutoscroll,
          "no-animation-message-fade" => Self::NoAnimationMessageFade,
@@ -429,6 +440,9 @@ impl FromStr for Tweak {
             }
             if let Some(percent) = name.strip_prefix(SPOTIFY_EMBED_VOLUME) {
                return percent.parse().map(Self::SpotifyEmbedVolume).map_err(drop);
+            }
+            if let Some(percent) = name.strip_prefix(VOICE_BOOST) {
+               return percent.parse().map(Self::VoiceBoost).map_err(drop);
             }
             if let Some(minutes) = name.strip_prefix(IDLE_TIMEOUT) {
                return minutes.parse().map(Self::IdleTimeout).map_err(drop);

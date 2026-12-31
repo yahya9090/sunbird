@@ -37,6 +37,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "always-trust"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
 name = "anonymise-file-names"
 version = "1.2.0"
 dependencies = [
@@ -976,6 +983,13 @@ dependencies = [
 
 [[package]]
 name = "voice-message-button"
+version = "1.0.0"
+dependencies = [
+ "sunbird-sdk",
+]
+
+[[package]]
+name = "volume-booster"
 version = "1.0.0"
 dependencies = [
  "sunbird-sdk",

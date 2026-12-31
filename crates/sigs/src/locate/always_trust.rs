@@ -1,9 +1,11 @@
 //! Locates Discord's `is_trusted_domain` and `is_trusted_protocol` checks
-//! called by the `masked-link-confirm` click handler.
+//! called by the `masked-link-confirm` click handler, and its test for files
+//! that can run code.
 
 use crate::{
    Found,
    index::Index,
+   one,
 };
 
 /// The two `MaskedLinkStore` trust predicates:
@@ -12,6 +14,37 @@ use crate::{
 pub struct AlwaysTrust {
    pub is_trusted_domain:   usize,
    pub is_trusted_protocol: usize,
+}
+
+/// An extension only the lists of files that can run code have.
+const RUNS: &str = "appref-ms";
+/// The test goes through this many lists, one after the other in data and
+/// taking this many bytes at most.
+const LISTS: usize = 3;
+const LISTS_SIZE: usize = 0x1000;
+
+/// `extern "C" fn(name: *const u8, len: usize) -> bool`, whether a file's name
+/// says it can run code, so its download asks first.
+pub fn runs_code(ix: &Index<'_>) -> Found<usize> {
+   let mut found = Vec::new();
+   for slot in ix.strs() {
+      if slot.len != RUNS.len() || ix.str_of(*slot) != RUNS {
+         continue;
+      }
+      let near = slot.slot.saturating_sub(LISTS_SIZE)..slot.slot + LISTS_SIZE;
+      for (site, _) in ix.loads_of(near.clone()) {
+         let Some(func) = ix.function(site) else {
+            continue;
+         };
+         let lists = func.loads().iter().filter(|at| near.contains(at)).count();
+         if lists == LISTS && func.calls().len() <= LISTS {
+            found.push(func.start);
+         }
+      }
+   }
+   found.sort_unstable();
+   found.dedup();
+   one("test for files that run code", &found)
 }
 
 fn callees(ix: &Index<'_>, func_addr: usize) -> Vec<usize> {

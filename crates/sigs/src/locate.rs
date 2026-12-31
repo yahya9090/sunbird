@@ -153,6 +153,8 @@ pub mod voice_controls;
 #[cfg(desktop_locators)]
 pub mod voice_join;
 #[cfg(desktop_locators)]
+pub mod voice_boost;
+#[cfg(desktop_locators)]
 pub mod voice_settings;
 #[cfg(desktop_locators)]
 pub mod fixed_color;
@@ -1150,7 +1152,9 @@ pub const LOCATORS: &[Locator] = &[
       families: DESKTOP,
       run:      |ix| {
          on_profiles_target(ix, || {
-            always_trust::always_trust(ix).map(|found| format!("{found:x?}"))
+            let links = always_trust::always_trust(ix)?;
+            let files = always_trust::runs_code(ix)?;
+            Ok(format!("{links:x?}, files @ {files:#x}"))
          })
       },
    },

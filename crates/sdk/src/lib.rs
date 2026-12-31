@@ -191,6 +191,12 @@ names! {
       /// Avatars, server icons and banners that can move always do, not only
       /// under the pointer. x86-64 Windows and Linux only.
       AnimateImages = "animate-images",
+      /// Links open without the "Leaving Discord" question, whatever their site
+      /// or application. x86-64 Windows and Linux only.
+      TrustLinks = "trust-links",
+      /// Files that can run code download without the "Potential Dangerous
+      /// Download" question. x86-64 Windows and Linux only.
+      TrustFiles = "trust-files",
       /// Wheel scrolling in the message and DM lists goes as far per line as in Settings,
       /// following Discord's zoom. Linux only.
       WheelLineHeight = "wheel-line-height",
@@ -297,6 +303,14 @@ pub fn quick_reactions(count: u8) -> String {
 #[must_use]
 pub fn spotify_embed_volume(percent: u8) -> String {
    format!("spotify-embed-volume-{percent}")
+}
+
+/// The `tweaks.take` name that plays a person whose volume in a call is at 200%
+/// at `percent` (200 to 1000) instead, and those between 100% and 200% in
+/// proportion, on x86-64 Linux. The last one taken wins.
+#[must_use]
+pub fn voice_boost(percent: u16) -> String {
+   format!("voice-boost-{percent}")
 }
 
 /// The `tweaks.take` name that plays Discord's own sounds (notifications,

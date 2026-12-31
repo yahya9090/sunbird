@@ -96,8 +96,14 @@ pub enum Hold {
    YoutubeEmbedUnblock,
    /// Avatars, icons and banners always move ([`crate::animated_images`]).
    AnimateImages,
+   /// Links open without a question ([`crate::always_trust`]).
+   TrustLinks,
+   /// Files that can run code download without one ([`crate::always_trust`]).
+   TrustFiles,
    /// Spotify embeds play at this volume ([`crate::embed_script`]).
    SpotifyEmbedVolume(u8),
+   /// A person at 200% in a call plays at this percentage ([`crate::voice_boost`]).
+   VoiceBoost(u16),
 }
 
 struct Held {
@@ -156,7 +162,10 @@ impl Hold {
          Self::YoutubeEmbedAds => "YouTube embed ads",
          Self::YoutubeEmbedUnblock => "refused YouTube embeds",
          Self::AnimateImages => "always animated images",
+         Self::TrustLinks => "trusted links",
+         Self::TrustFiles => "trusted files",
          Self::SpotifyEmbedVolume(_) => "Spotify embed volume",
+         Self::VoiceBoost(_) => "voice boost",
       }
    }
 }
@@ -314,8 +323,16 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
       Hold::YoutubeEmbedAds | Hold::YoutubeEmbedUnblock | Hold::SpotifyEmbedVolume(_) => false,
       #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
       Hold::AnimateImages => crate::animated_images::ready(),
+      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+      Hold::TrustLinks => crate::always_trust::links_ready(),
+      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+      Hold::TrustFiles => crate::always_trust::files_ready(),
       #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
-      Hold::AnimateImages => false,
+      Hold::AnimateImages | Hold::TrustLinks | Hold::TrustFiles => false,
+      #[cfg(all(x86_desktop, target_os = "linux"))]
+      Hold::VoiceBoost(_) => crate::voice_boost::ready(),
+      #[cfg(not(all(x86_desktop, target_os = "linux")))]
+      Hold::VoiceBoost(_) => false,
    };
    note(owner, &hold, taken);
    if !taken {
@@ -413,7 +430,10 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
          | Hold::YoutubeEmbedAds
          | Hold::YoutubeEmbedUnblock
          | Hold::AnimateImages
-         | Hold::SpotifyEmbedVolume(_) => {},
+         | Hold::TrustLinks
+         | Hold::TrustFiles
+         | Hold::SpotifyEmbedVolume(_)
+         | Hold::VoiceBoost(_) => {},
       }
       false
    });
@@ -559,5 +579,17 @@ fn apply(held: &[Held]) {
       }),
    });
    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
-   crate::animated_images::enable(held.iter().any(|entry| entry.hold == Hold::AnimateImages));
+   {
+      let held = |hold: Hold| held.iter().any(|entry| entry.hold == hold);
+      crate::animated_images::enable(held(Hold::AnimateImages));
+      crate::always_trust::trust(held(Hold::TrustLinks), held(Hold::TrustFiles));
+   }
+   #[cfg(all(x86_desktop, target_os = "linux"))]
+   crate::voice_boost::set(held.iter().rev().find_map(|entry| {
+      if let Hold::VoiceBoost(percent) = entry.hold {
+         Some(percent)
+      } else {
+         None
+      }
+   }));
 }

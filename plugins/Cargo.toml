@@ -4,6 +4,7 @@ members  = [
   "always-animate",
   "always-expand-roles",
   "always-super",
+  "always-trust",
   "anonymise-file-names",
   "audio-spectrum",
   "auto-dnd-while-playing",
@@ -105,6 +106,7 @@ members  = [
   "view-raw",
   "voice-indicator",
   "voice-message-button",
+  "volume-booster",
   "who-reacted",
 ]
 resolver = "3"
