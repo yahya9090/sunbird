@@ -60,6 +60,7 @@ use phoenix_sigs::locate::http;
 use serde::Deserialize;
 
 mod outgoing;
+pub use outgoing::on_runtime;
 
 use crate::{
    clients,

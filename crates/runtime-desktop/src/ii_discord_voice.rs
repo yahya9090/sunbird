@@ -7,11 +7,18 @@
 //! Subscribes to `READY`, `GUILD_CREATE`, `CHANNEL_CREATE`,
 //! `VOICE_STATE_UPDATE`, `VOICE_STATE_UPDATE_BATCH`, and `MESSAGE_CREATE` via
 //! `phoenix_runtime::gateway::set_native_tap` so Quickshell receives live
-//! voice channel, participant, mute/deaf, and DM/mention notice updates with
-//! zero polling or extra binary locators.
+//! voice channel, participant, mute/deaf, and DM/mention notice updates.
+//!
+//! The input mode, users' volumes and local mutes, and who is speaking come
+//! from Discord's own functions ([`crate::voice_settings`]), so what Quickshell
+//! shows is what Discord applies. The input mode and volumes have no event, so
+//! they are read every [`REFRESH`] while Quickshell is connected.
 
 use std::{
-   collections::HashMap,
+   collections::{
+      HashMap,
+      HashSet,
+   },
    io::{
       BufRead,
       BufReader,
@@ -51,7 +58,8 @@ const EVENTS: &[&str] = &[
    "VOICE_STATE_UPDATE_BATCH",
    "MESSAGE_CREATE",
 ];
-const FEATURES: &[&str] = &["userVoice", "inputMode", "messageNotices"];
+/// How often settings changed in Discord itself are looked for.
+const REFRESH: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Default)]
 struct UserInfo {
@@ -84,71 +92,119 @@ struct VoiceState {
    channels:       HashMap<String, ChannelInfo>,
    nicks:          HashMap<(String, String), String>, // (guild_id, user_id) -> nick
    voice_by_user:  HashMap<String, VoiceEntry>,
-   user_volumes:   HashMap<String, u32>,
-   user_mutes:     HashMap<String, bool>,
-   input_mode:     String,
+   /// How users sound here, as last read from Discord.
+   heard:          HashMap<u64, Heard>,
+   speaking:       HashSet<u64>,
+   /// Whether push to talk is on, once Discord has said.
+   push_to_talk:   Option<bool>,
    current_mute:   bool,
    current_deaf:   bool,
 }
 
-fn device_prefs_path() -> Option<PathBuf> {
-   let home = std::env::var_os("HOME")?;
-   Some(PathBuf::from(home).join(".local/share/discord-phoenix/device_prefs.json"))
-}
+#[cfg(x86_desktop)]
+use crate::voice_settings::{
+   self,
+   User as Heard,
+};
+#[cfg(not(x86_desktop))]
+use self::unsupported::{
+   self as voice_settings,
+   User as Heard,
+};
 
-fn read_input_mode() -> String {
-   let Some(path) = device_prefs_path() else {
-      return "VOICE_ACTIVITY".to_owned();
-   };
-   let Ok(raw) = std::fs::read_to_string(path) else {
-      return "VOICE_ACTIVITY".to_owned();
-   };
-   let Ok(root) = serde_json::from_str::<Value>(&raw) else {
-      return "VOICE_ACTIVITY".to_owned();
-   };
-   let ptt = root
-      .get("desktop.voice")
-      .and_then(Value::as_str)
-      .and_then(|s| serde_json::from_str::<Value>(s).ok())
-      .and_then(|v| v.get("push_to_talk").and_then(Value::as_bool))
-      .unwrap_or(false);
-   if ptt {
-      "PUSH_TO_TALK".to_owned()
-   } else {
-      "VOICE_ACTIVITY".to_owned()
-   }
-}
+/// Stands in where the voice settings are not located, so the features are not
+/// offered.
+#[cfg(not(x86_desktop))]
+mod unsupported {
+   use std::collections::HashMap;
 
-fn write_input_mode(mode: &str) {
-   let want_ptt = mode == "PUSH_TO_TALK";
-   let Some(path) = device_prefs_path() else {
-      return;
-   };
-   let Ok(raw) = std::fs::read_to_string(&path) else {
-      return;
-   };
-   let Ok(mut root) = serde_json::from_str::<Value>(&raw) else {
-      return;
-   };
-   let Some(voice_str) = root.get("desktop.voice").and_then(Value::as_str) else {
-      return;
-   };
-   let Ok(mut voice_obj) = serde_json::from_str::<Value>(voice_str) else {
-      return;
-   };
-   if let Some(map) = voice_obj.as_object_mut() {
-      map.insert("push_to_talk".to_owned(), Value::Bool(want_ptt));
+   use phoenix_runtime::discord::DiscordError;
+
+   #[derive(Clone, Copy, Debug, PartialEq)]
+   pub struct User {
+      pub volume: f64,
+      pub muted:  bool,
    }
-   if let (Some(root_map), Ok(new_voice)) =
-      (root.as_object_mut(), serde_json::to_string(&voice_obj))
-   {
-      root_map.insert("desktop.voice".to_owned(), Value::String(new_voice));
-      let tmp = path.with_extension("json.ii-tmp");
-      if let Ok(out) = serde_json::to_vec(&root)
-         && std::fs::write(&tmp, out).is_ok()
-      {
-         let _ = std::fs::rename(tmp, path);
+
+   impl Default for User {
+      fn default() -> Self {
+         Self {
+            volume: 100.0,
+            muted:  false,
+         }
       }
+   }
+
+   const ERROR: DiscordError = DiscordError::NotInBuild {
+      what: "the voice settings",
+   };
+
+   pub fn supported() -> bool {
+      false
+   }
+
+   pub fn push_to_talk() -> Result<bool, DiscordError> {
+      Err(ERROR)
+   }
+
+   pub fn set_push_to_talk(_: bool) -> Result<(), DiscordError> {
+      Err(ERROR)
+   }
+
+   pub fn set_user(_: u64, _: u64, _: Option<bool>, _: Option<f64>) -> Result<(), DiscordError> {
+      Err(ERROR)
+   }
+
+   pub fn users(_: u64) -> Result<HashMap<u64, User>, DiscordError> {
+      Err(ERROR)
+   }
+}
+
+/// Notes that `user` in the call started or stopped speaking.
+#[cfg_attr(not(x86_desktop), expect(dead_code, reason = "nothing reports it there"))]
+pub fn on_speaking(user: u64, on: bool) {
+   let changed = state_lock().lock().is_ok_and(|mut st| {
+      if on {
+         st.speaking.insert(user)
+      } else {
+         st.speaking.remove(&user)
+      }
+   });
+   if changed {
+      push(Outbound::State);
+   }
+}
+
+/// Reads the input mode and users' volumes again, and tells Quickshell when
+/// one changed.
+fn refresh() {
+   if !voice_settings::supported() {
+      return;
+   }
+   let own = state_lock()
+      .lock()
+      .ok()
+      .and_then(|st| st.me.as_ref()?.id.parse::<u64>().ok());
+   let mode = voice_settings::push_to_talk();
+   let heard = own.map(voice_settings::users);
+   let changed = state_lock().lock().is_ok_and(|mut st| {
+      let mut changed = false;
+      if let Ok(on) = mode
+         && st.push_to_talk != Some(on)
+      {
+         st.push_to_talk = Some(on);
+         changed = true;
+      }
+      if let Some(Ok(heard)) = heard
+         && st.heard != heard
+      {
+         st.heard = heard;
+         changed = true;
+      }
+      changed
+   });
+   if changed {
+      push(Outbound::State);
    }
 }
 
@@ -286,6 +342,17 @@ fn apply_voice_state(st: &mut VoiceState, vs: &Value, fallback_guild: &str) {
       let g = str_field(vs, "guild_id");
       if g.is_empty() { fallback_guild.to_owned() } else { g }
    };
+
+   // Nobody says that someone who left or moved stopped speaking.
+   if st.voice_by_user.get(&user_id).is_some_and(|entry| entry.channel_id != channel_id)
+      && let Ok(user) = user_id.parse::<u64>()
+   {
+      if st.me.as_ref().is_some_and(|me| me.id == user_id) {
+         st.speaking.clear();
+      } else {
+         st.speaking.remove(&user);
+      }
+   }
 
    if channel_id.is_empty() {
       st.voice_by_user.remove(&user_id);
@@ -526,6 +593,8 @@ fn build_state_line() -> String {
                .or_else(|| u.map(|u| u.nick.as_str()).filter(|s| !s.is_empty()))
                .unwrap_or(username);
             let avatar = u.map(|u| u.avatar.as_str()).unwrap_or("");
+            let id = e.user_id.parse::<u64>().unwrap_or(0);
+            let heard = st.heard.get(&id).copied().unwrap_or_default();
             json!({
                "id": e.user_id,
                "username": username,
@@ -533,9 +602,9 @@ fn build_state_line() -> String {
                "avatar": avatar,
                "mute": e.mute,
                "deaf": e.deaf,
-               "speaking": false,
-               "volume": st.user_volumes.get(&e.user_id).copied().unwrap_or(100),
-               "localMute": st.user_mutes.get(&e.user_id).copied().unwrap_or(false),
+               "speaking": st.speaking.contains(&id),
+               "volume": heard.volume.round(),
+               "localMute": heard.muted,
             })
          })
          .collect();
@@ -560,10 +629,15 @@ fn build_state_line() -> String {
       })
    });
 
-   let input_mode = if st.input_mode.is_empty() {
-      read_input_mode()
-   } else {
-      st.input_mode.clone()
+   let mut features = vec!["messageNotices"];
+   if voice_settings::supported() {
+      features.extend(["userVoice", "inputMode"]);
+   }
+   // Quickshell hides the switch while this is empty.
+   let input_mode = match st.push_to_talk {
+      Some(true) => "PUSH_TO_TALK",
+      Some(false) => "VOICE_ACTIVITY",
+      None => "",
    };
 
    let payload = json!({
@@ -572,7 +646,7 @@ fn build_state_line() -> String {
          "version": 1,
          "backend": "vencord",
          "timestamp": now_ms(),
-         "features": FEATURES,
+         "features": features,
          "user": user_val,
          "channel": channel_val,
          "users": users_val,
@@ -591,10 +665,13 @@ fn handle_command(line: &str) {
    if val.get("type").and_then(Value::as_str) != Some("command") {
       return;
    }
-   let (cur_mute, cur_deaf) = state_lock()
+   let (cur_mute, cur_deaf, own) = state_lock()
       .lock()
-      .map(|s| (s.current_mute, s.current_deaf))
-      .unwrap_or((false, false));
+      .map(|s| {
+         let own = s.me.as_ref().and_then(|me| me.id.parse::<u64>().ok());
+         (s.current_mute, s.current_deaf, own)
+      })
+      .unwrap_or((false, false, None));
 
    if let Some(want_mute) = val.get("mute").and_then(Value::as_bool)
       && want_mute != cur_mute
@@ -608,33 +685,31 @@ fn handle_command(line: &str) {
    {
       log::warn!("ii-discord-voice: toggleDeafen failed: {err}");
    }
-   let mut push_state = false;
+   let mut changed = false;
    if let Some(mode) = val.get("inputMode").and_then(Value::as_str)
       && matches!(mode, "PUSH_TO_TALK" | "VOICE_ACTIVITY")
    {
-      write_input_mode(mode);
-      if let Ok(mut st) = state_lock().lock() {
-         st.input_mode = mode.to_owned();
+      match voice_settings::set_push_to_talk(mode == "PUSH_TO_TALK") {
+         Ok(()) => changed = true,
+         Err(err) => log::warn!("ii-discord-voice: input mode: {err}"),
       }
-      push_state = true;
    }
    if let Some(uv) = val.get("userVoice").and_then(Value::as_object)
-      && let Some(uid) = uv.get("userId").and_then(Value::as_str)
-      && !uid.is_empty()
+      && let Some(user) = uv
+         .get("userId")
+         .and_then(Value::as_str)
+         .and_then(|id| id.parse::<u64>().ok())
+      && let Some(own) = own
    {
-      if let Ok(mut st) = state_lock().lock() {
-         if let Some(vol) = uv.get("volume").and_then(Value::as_f64) {
-            st.user_volumes
-               .insert(uid.to_owned(), vol.clamp(0.0, 200.0).round() as u32);
-         }
-         if let Some(m) = uv.get("mute").and_then(Value::as_bool) {
-            st.user_mutes.insert(uid.to_owned(), m);
-         }
+      let volume = uv.get("volume").and_then(Value::as_f64);
+      let muted = uv.get("mute").and_then(Value::as_bool);
+      match voice_settings::set_user(own, user, muted, volume) {
+         Ok(()) => changed = true,
+         Err(err) => log::warn!("ii-discord-voice: user volume: {err}"),
       }
-      push_state = true;
    }
-   if push_state {
-      push(Outbound::State);
+   if changed {
+      refresh();
    }
 }
 
@@ -643,6 +718,18 @@ pub fn start() {
       return;
    }
    gateway::set_native_tap(on_gateway_event, EVENTS);
+
+   std::thread::Builder::new()
+      .name("ii-discord-voice-settings".to_owned())
+      .spawn(|| {
+         loop {
+            std::thread::sleep(REFRESH);
+            if tx_slot().lock().is_ok_and(|slot| slot.is_some()) {
+               refresh();
+            }
+         }
+      })
+      .ok();
 
    std::thread::Builder::new()
       .name("ii-discord-voice".to_owned())

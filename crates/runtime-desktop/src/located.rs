@@ -404,6 +404,14 @@ pub static VOICE_CONTROLS: Locator<locate::voice_controls::VoiceControls> =
    Locator::new("voice_controls::voice_controls", |ix| {
       locate::voice_controls::voice_controls(ix)
    });
+#[cfg(all(target_os = "linux", x86_desktop))]
+pub static VOICE_SETTINGS: Locator<locate::voice_settings::VoiceSettings> =
+   Locator::new("voice_settings::voice_settings", |ix| {
+      locate::voice_settings::voice_settings(ix)
+   });
+#[cfg(all(target_os = "linux", x86_desktop))]
+pub static SPEAKING: Locator<usize> =
+   Locator::new("voice_settings::speaking", |ix| locate::voice_settings::speaking(ix));
 #[cfg(all(windows, x86_desktop))]
 pub static GO_LIVE_CONTROLS: Locator<locate::stream_source::StreamControls> =
    Locator::new("stream_source::controls", |ix| locate::stream_source::controls(ix));
@@ -660,6 +668,10 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &MANA_THEME,
       &MARK_READ,
       &VOICE_CONTROLS,
+      #[cfg(all(target_os = "linux", x86_desktop))]
+      &VOICE_SETTINGS,
+      #[cfg(all(target_os = "linux", x86_desktop))]
+      &SPEAKING,
       #[cfg(all(windows, x86_desktop))]
       &GO_LIVE_CONTROLS,
       &BUILTIN_TABLE,

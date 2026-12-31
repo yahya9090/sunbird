@@ -174,6 +174,8 @@ mod views;
 mod voice;
 #[cfg(any(x86_desktop, arm64_desktop))]
 mod voice_join;
+#[cfg(all(target_os = "linux", x86_desktop))]
+mod voice_settings;
 #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
 #[cfg(all(target_os = "linux", x86_desktop))] mod window_track;
 
@@ -639,6 +641,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("user_settings", || user_settings::install(&ix));
    #[cfg(any(x86_desktop, target_os = "macos"))]
    feature("voice", || voice::install(&ix));
+   #[cfg(all(target_os = "linux", x86_desktop))]
+   feature("voice_settings", || voice_settings::install(&image, &ix));
    #[cfg(all(windows, x86_desktop))]
    feature("go_live_controls", || stream_source::install(&ix));
    #[cfg(any(x86_desktop, target_os = "macos"))]

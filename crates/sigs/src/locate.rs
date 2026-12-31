@@ -153,6 +153,8 @@ pub mod voice_controls;
 #[cfg(desktop_locators)]
 pub mod voice_join;
 #[cfg(desktop_locators)]
+pub mod voice_settings;
+#[cfg(desktop_locators)]
 pub mod titlebar;
 #[cfg(desktop_locators)]
 pub mod tokio;
@@ -974,6 +976,32 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| {
          if redraw_desktop(ix) {
             voice_controls::voice_controls(ix).map(|found| format!("{found:x?}"))
+         } else {
+            Ok("unsupported desktop target".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "voice settings",
+      families: DESKTOP,
+      run:      |ix| {
+         use phoenix_hook::image::Format;
+         if redraw_desktop(ix) && ix.image.format == Format::Elf {
+            voice_settings::voice_settings(ix).map(|found| format!("{found:x?}"))
+         } else {
+            Ok("unsupported desktop target".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "voice speaking",
+      families: DESKTOP,
+      run:      |ix| {
+         use phoenix_hook::image::Format;
+         if redraw_desktop(ix) && ix.image.format == Format::Elf {
+            hookable(ix, voice_settings::speaking(ix)?)
          } else {
             Ok("unsupported desktop target".to_owned())
          }

@@ -1048,7 +1048,42 @@ struct Job {
 
 enum Message {
    Request(Box<Job>),
+   /// Something else to run in Discord's runtime.
+   Run(Box<dyn FnOnce() + Send>),
    Wake,
+}
+
+/// Runs `call` on the request thread, in Discord's runtime, and waits for it.
+///
+/// `call` must not block, as it holds up every plugin request.
+pub fn on_runtime<T: Send + 'static>(
+   call: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, DiscordError> {
+   let failed = |why: &str| {
+      DiscordError::Network {
+         path:    String::new(),
+         message: why.to_owned(),
+      }
+   };
+   let runtime = runtime()?;
+   if current_handle(runtime).map(release_handle).is_some() {
+      return Err(failed("asked from one of Discord's own threads, which must never wait on it"));
+   }
+   // The request thread enters the runtime once, so it must not start before
+   // there is one.
+   if HANDLE.get().is_none() {
+      return Err(failed("Discord's runtime hasn't sent a request of its own yet"));
+   }
+   let (reply, answer) = mpsc::sync_channel(1);
+   worker()
+      .map_err(|why| failed(&why))?
+      .send(Message::Run(Box::new(move || {
+         let _ = reply.send(call());
+      })))
+      .map_err(|_| failed("the request thread is gone"))?;
+   answer
+      .recv_timeout(Duration::from_secs(5))
+      .map_err(|_| failed("Discord's runtime did not run it"))
 }
 
 fn worker() -> Result<&'static Sender<Message>, String> {
@@ -1133,6 +1168,9 @@ fn serve(receiver: &Receiver<Message>, sender: Sender<Message>) {
          (Ok(Message::Request(job)), Err(why)) => {
             let _ = job.reply.send(Err(Failure::Other(why.clone())));
          },
+         (Ok(Message::Run(call)), Ok(_)) => call(),
+         // Dropping it tells the caller.
+         (Ok(Message::Run(_)), Err(_)) => {},
          (Ok(Message::Wake) | Err(RecvTimeoutError::Timeout), _) => {},
          (Err(RecvTimeoutError::Disconnected), _) => return,
       }
