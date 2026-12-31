@@ -25,7 +25,8 @@ jobs:
 
       - name: Save patch stack
         run: |
-          mkdir -p /tmp/sunbird-patches /tmp/sunbird-fork-plugins
+          mkdir -p /tmp/sunbird-patches /tmp/sunbird-fork-plugins /tmp/sunbird-workflows
+          cp .github/workflows/release-fork.yml .github/workflows/sync-upstream.yml /tmp/sunbird-workflows/
           cp patches/*.patch /tmp/sunbird-patches/
           cp -r fork-plugins/* /tmp/sunbird-fork-plugins/ 2>/dev/null || true
 
@@ -48,7 +49,8 @@ jobs:
             git am --3way "$p"
             echo "::endgroup::"
           done
-          git add -f patches/ fork-plugins/
+          cp /tmp/sunbird-workflows/*.yml .github/workflows/
+          git add -f patches/ fork-plugins/ .github/workflows/
           git commit --allow-empty -m "chore: keep patch stack and fork-plugins on patched branch" || true
 
       - name: Push updated patched branch
