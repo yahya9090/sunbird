@@ -170,6 +170,8 @@ mod channel;
 #[path = "../../inject/src/version_info.rs"]
 mod version_info;
 mod views;
+#[cfg(target_os = "linux")]
+mod trim;
 #[cfg(any(x86_desktop, target_os = "macos"))]
 mod voice;
 #[cfg(any(x86_desktop, arm64_desktop))]
@@ -865,6 +867,8 @@ pub fn start(home: PathBuf, bundled: Vec<Plugin>) -> Result<Started, Error> {
       .take();
    if let Some((image, registry)) = prepared {
       let started = phoenix_runtime::start_hooked(&Desktop, image, registry, home, bundled);
+      #[cfg(target_os = "linux")]
+      trim::start();
       #[cfg(all(x86_desktop, windows))]
       unread_badge::active::started();
       return started;
