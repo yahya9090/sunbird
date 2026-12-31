@@ -1,0 +1,374 @@
+From db63d0a68ec32a401a48379f654420c841a3404c Mon Sep 17 00:00:00 2001
+From: yahya9090 <yahya9090@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 22:28:13 +0300
+Subject: [PATCH] runtime-desktop: reshape every slider, and keep painted
+ corners in the box
+
+Discord compiles its slider into several crates, and the locator knew only two
+of the five copies, so volumes, bitrate and others kept the thin track. The
+handles of those carry no component name, so a handle is now told by the track
+it lies on, and the outline painted after it goes when it is reshaped.
+Sunbird's own slider takes the same shape.
+
+A `::box` radius larger than the box cut the fill away, since Discord limits
+corners before it paints a quad: pills lost their round half or all of it.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/runtime-desktop/src/elements/paint.rs | 83 +++++++++++++++++++-
+ crates/runtime-desktop/src/mana_theme.rs     |  4 +-
+ crates/runtime-desktop/src/modal.rs          | 70 +++++++++++++----
+ crates/runtime-desktop/src/slider_track.rs   |  5 ++
+ crates/sigs/src/locate/slider_track.rs       | 13 ++-
+ docs/element-rules.md                        |  2 +-
+ 6 files changed, 154 insertions(+), 23 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/elements/paint.rs b/crates/runtime-desktop/src/elements/paint.rs
+index 6ff8a978..392b03dc 100644
+--- a/crates/runtime-desktop/src/elements/paint.rs
++++ b/crates/runtime-desktop/src/elements/paint.rs
+@@ -68,6 +68,15 @@ const ENDINGS: [Target; 5] =
+ /// and between them.
+ const THUMB_PX: std::ops::RangeInclusive<f32> = 15.0..=21.0;
+ 
++/// How thick a slider's track is at 100% zoom, at rest and under the pointer.
++fn track_px() -> [f32; 2] {
++   #[cfg(all(target_os = "linux", x86_desktop))]
++   if let Some(px) = crate::slider_track::shown() {
++      return [px; 2];
++   }
++   [4.0, 6.0]
++}
++
+ pub static HOOKS: [Hook; 4] = [
+    hook!("paint glyph", painted::<GLYPH>),
+    hook!("paint image", painted::<IMAGE>),
+@@ -89,6 +98,12 @@ thread_local! {
+    /// The glyphs of one run of text come one after another under the same
+    /// stack.
+    static MEMO: RefCell<[Memo; ENDINGS.len()]> = RefCell::new(Default::default());
++   /// The bounds of the last quad as thick as a slider's track, which its
++   /// handle is painted over.
++   static TRACK: Cell<Floats> = const { Cell::new([0.0; 4]) };
++   /// The bounds Discord gave the last handle that was reshaped. Its border
++   /// is a quad of its own that comes after it.
++   static HANDLE: Cell<Option<Floats>> = const { Cell::new(None) };
+ }
+ 
+ #[derive(Default)]
+@@ -218,12 +233,21 @@ unsafe fn repaint(kind: usize, x: &mut [usize; INTS]) {
+       if kind == QUAD {
+          // SAFETY: `paint_quad`'s `&PaintQuad`, of the shape `paints` read.
+          let host = unsafe { Quad::read(x[subject] as *const u8, &found.paints.shape) };
+-         let thumb = sheet.index.any_ending_in(Target::Thumb) && host.thumb();
++         let thumbs = sheet.index.any_ending_in(Target::Thumb);
++         if thumbs && host.track() {
++            TRACK.set(host.get(host.shape.bounds));
++         }
++         let thumb = thumbs && host.thumb() && host.lies_on(TRACK.get());
+          if thumb {
+             matched(&mut memos[THUMB], &sheet, sheet.generation, THUMB, stack);
+          }
+          let thumb = thumb && !memos[THUMB].rules.is_empty();
+-         if memos[QUAD].rules.is_empty() && !thumb {
++         // The outline of a handle that has another shape now.
++         let outline = thumbs
++            && !host.filled()
++            && host.bordered()
++            && HANDLE.get() == Some(host.get(host.shape.bounds));
++         if memos[QUAD].rules.is_empty() && !thumb && !outline {
+             return;
+          }
+          let mut quad = host;
+@@ -234,7 +258,13 @@ unsafe fn repaint(kind: usize, x: &mut [usize; INTS]) {
+             for prop in props(&memos[THUMB]) {
+                reshape(&mut quad, &host, prop);
+             }
++            HANDLE.set(Some(host.get(host.shape.bounds)));
++         }
++         if outline {
++            quad.set(quad.shape.border_widths, [0.0; 4]);
++            HANDLE.set(None);
+          }
++         quad.fit_corners();
+          x[subject] = QUAD_COPY.with(|cell| {
+             cell.set(quad.bytes);
+             cell.as_ptr() as usize
+@@ -441,6 +471,32 @@ impl Quad {
+       self.get(self.shape.border_widths).iter().any(|&width| width > 0.0)
+    }
+ 
++   /// Keeps the corners within the box, as Discord does before it paints
++   /// one: the renderer leaves out what a larger radius cuts off.
++   fn fit_corners(&mut self) {
++      let [_, _, width, height] = self.get(self.shape.bounds);
++      let most = width.min(height).max(0.0) / 2.0;
++      let radii = self.get(self.shape.corner_radii).map(|radius| radius.min(most));
++      self.set(self.shape.corner_radii, radii);
++   }
++
++   /// Whether it is as thick as the track of a slider, or a part of one.
++   fn track(&self) -> bool {
++      let height = self.get(self.shape.bounds)[3] / at_zoom(1.0);
++      self.filled() && track_px().iter().any(|px| (height - px).abs() < 0.25)
++   }
++
++   /// Whether its middle is on the line through `track`'s, at most a handle
++   /// past its ends: an empty part of a track has no width.
++   fn lies_on(&self, track: Floats) -> bool {
++      let [x, y, width, height] = self.get(self.shape.bounds);
++      let (middle, across) = (x + width / 2.0, y + height / 2.0);
++      track[3] > 0.0
++         && (across - (track[1] + track[3] / 2.0)).abs() < 1.0
++         && middle > track[0] - width
++         && middle < track[0] + track[2] + width
++   }
++
+    /// Whether it is a filled circle the size of a slider's handle.
+    fn thumb(&self) -> bool {
+       let [_, _, width, height] = self.get(self.shape.bounds);
+@@ -576,6 +632,29 @@ mod tests {
+       assert!(!host.thumb(), "a track");
+    }
+ 
++   #[test]
++   fn a_handle_lies_on_its_track() {
++      let mut handle = quad([0.0, 0.0, 1.0, 1.0], [0.0; 4]);
++      handle.set(handle.shape.bounds, [100.0, 50.0, 16.0, 16.0]);
++      assert!(handle.lies_on([20.0, 56.0, 300.0, 4.0]));
++      assert!(handle.lies_on([108.0, 56.0, 0.0, 4.0]), "an empty part");
++      assert!(!handle.lies_on([20.0, 80.0, 300.0, 4.0]), "another row");
++      assert!(!handle.lies_on([200.0, 56.0, 300.0, 4.0]), "beside it");
++      assert!(!handle.lies_on([0.0; 4]), "no track yet");
++      let mut track = handle;
++      track.set(track.shape.bounds, [20.0, 56.0, 300.0, 4.0]);
++      assert!(track.track() && !handle.track());
++   }
++
++   #[test]
++   fn corners_stay_within_the_box() {
++      let mut button = quad([0.0, 0.0, 1.0, 1.0], [0.0; 4]);
++      button.set(button.shape.bounds, [0.0, 0.0, 40.0, 30.0]);
++      button.set(button.shape.corner_radii, [999.0, 6.0, 6.0, 999.0]);
++      button.fit_corners();
++      assert_eq!(button.get(button.shape.corner_radii), [15.0, 6.0, 6.0, 15.0]);
++   }
++
+    #[test]
+    fn a_box_changes_only_the_part_it_has() {
+       let white = Prop::Background(Color::rgb(255, 255, 255));
+diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
+index 6b1657eb..ab7c456d 100644
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -2331,7 +2331,7 @@ pub(crate) mod tests {
+       patch_window_theme(&hooks, dark.as_mut_ptr());
+       assert!(!crate::elements::flush(ThemeMode::Dark), "already in effect");
+       assert!(repaints(), "a window's own mode");
+-      set_css(":root { --background-base-low: #73c48b; }");
++      let _ = set_css(":root { --background-base-low: #73c48b; }");
+       repaints();
+       let scope = super::AlignedBuf {
+          words: vec![0xFFFF_FFFF_FF00_0000, 0],
+@@ -2344,7 +2344,7 @@ pub(crate) mod tests {
+       // SAFETY: a scope's tables stay where they are.
+       let first = || unsafe { held.cast::<u32>().read() };
+       assert_eq!(first(), 0x73C4_8BFF);
+-      set_css(":root { --background-base-low: #ffffff; }");
++      let _ = set_css(":root { --background-base-low: #ffffff; }");
+       repaints();
+       assert_eq!(first(), 0xFFFF_FFFF, "a scope a view kept follows the theme");
+       STATE.lock().unwrap_or_else(PoisonError::into_inner).base = None;
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 4058663a..b60471a7 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -6396,6 +6396,37 @@ impl BodyWidth {
+ const TRACK_PX: f32 = 6.0;
+ const THUMB_PX: f32 = 14.0;
+ 
++/// How a track and its thumbs are drawn. A theme that makes Discord's tracks
++/// thicker gets the upright handle that goes with one, a gap on both sides.
++#[derive(Clone, Copy)]
++struct Shape {
++   track:  f32,
++   /// The thumb's, which the row is as tall as.
++   height: f32,
++   width:  f32,
++   gap:    f32,
++}
++
++impl Shape {
++   fn now() -> Self {
++      #[cfg(all(target_os = "linux", x86_desktop))]
++      if let Some(track) = crate::slider_track::shown().filter(|&track| track > TRACK_PX) {
++         return Self {
++            track,
++            height: track * 2.0,
++            width: 18.0,
++            gap: 7.0,
++         };
++      }
++      Self {
++         track:  TRACK_PX,
++         height: THUMB_PX,
++         width:  THUMB_PX,
++         gap:    0.0,
++      }
++   }
++}
++
+ /// What [`slider_row`] draws, gathered so the two section kinds share it.
+ struct SliderRow<'a> {
+    page:     u64,
+@@ -6485,7 +6516,7 @@ fn slider_row(row: &SliderRow<'_>) -> Option<RawDiv> {
+          s.length(s.at.size[0], gpui_px(row.width.px()));
+          s.float(s.at.flex_shrink, 0.0);
+       }
+-      s.length(s.at.size[1], gpui_px(THUMB_PX));
++      s.length(s.at.size[1], gpui_px(Shape::now().height));
+    });
+    // Where the thumbs travel, half a thumb clear of each end so one at an
+    // extreme is not clipped.
+@@ -6495,7 +6526,7 @@ fn slider_row(row: &SliderRow<'_>) -> Option<RawDiv> {
+       s.length(s.at.inset[0], gpui_px(0.0));
+       s.length(s.at.inset[1], gpui_px(THUMB_PX / 2.0));
+       s.length(s.at.inset[3], gpui_px(THUMB_PX / 2.0));
+-      s.length(s.at.size[1], gpui_px(THUMB_PX));
++      s.length(s.at.size[1], gpui_px(Shape::now().height));
+    });
+    let (start, span) = if row.shape.range { (low, high - low) } else { (0.0, low) };
+    lane = gpui::push_div(lane, rail(0.0, 1.0, false, &pal)?);
+@@ -6524,13 +6555,14 @@ fn rail(
+    pal: &crate::mana_theme::SunbirdPalette,
+ ) -> Option<RawDiv> {
+    let mut part = gpui::raw_div()?;
++   let Shape { track, height, .. } = Shape::now();
+    gpui::style_div(&mut part, |s| {
+       s.set(s.at.position, POSITION_ABSOLUTE);
+       s.length(s.at.inset[3], gpui::fraction(start.clamp(0.0, 1.0)));
+-      s.length(s.at.inset[0], gpui_px((THUMB_PX - TRACK_PX) / 2.0));
++      s.length(s.at.inset[0], gpui_px((height - track) / 2.0));
+       s.length(s.at.size[0], gpui::fraction(span.clamp(0.0, 1.0)));
+-      s.length(s.at.size[1], gpui_px(TRACK_PX));
+-      s.lengths(&s.at.corner_radii, gpui_px(TRACK_PX / 2.0));
++      s.length(s.at.size[1], gpui_px(track));
++      s.lengths(&s.at.corner_radii, gpui_px(track / 2.0));
+       s.solid_background(if filled {
+          crate::mana_theme::color_to_hsla(pal.accent, None)
+       } else {
+@@ -6568,19 +6600,25 @@ fn thumb(
+       on_slide: Arc::clone(row.on_slide),
+    }));
+    let mut div = gpui::raw_div()?;
++   let Shape { height, width, gap, .. } = Shape::now();
+    gpui::style_div(&mut div, |s| {
+       s.set(s.at.position, POSITION_ABSOLUTE);
+-      s.length(s.at.inset[3], gpui_px(-THUMB_PX / 2.0));
++      s.length(s.at.inset[3], gpui_px(-width / 2.0));
+       s.length(s.at.inset[0], gpui_px(0.0));
+-      s.length(s.at.size[0], gpui_px(THUMB_PX));
+-      s.length(s.at.size[1], gpui_px(THUMB_PX));
+-      s.lengths(&s.at.corner_radii, gpui_px(THUMB_PX / 2.0));
+-      s.lengths(&s.at.border_widths, gpui_px(1.0));
+-      s.hsla(
+-         s.at.border_color,
+-         crate::mana_theme::color_to_hsla(pal.accent, None),
+-      );
+-      s.solid_background(crate::mana_theme::color_to_hsla(pal.text, None));
++      s.length(s.at.size[0], gpui_px(width));
++      s.length(s.at.size[1], gpui_px(height));
++      s.lengths(&s.at.corner_radii, gpui_px(width / 2.0));
++      let (edge, fill) = if gap > 0.0 {
++         // The border is the gap on both sides of an upright handle.
++         s.length(s.at.border_widths[1], gpui_px(gap));
++         s.length(s.at.border_widths[3], gpui_px(gap));
++         (pal.bg_surface, pal.accent)
++      } else {
++         s.lengths(&s.at.border_widths, gpui_px(1.0));
++         (pal.accent, pal.text)
++      };
++      s.hsla(s.at.border_color, crate::mana_theme::color_to_hsla(edge, None));
++      s.solid_background(crate::mana_theme::color_to_hsla(fill, None));
+    });
+    gpui::pointing(&mut div);
+    // The action's id plus one, as page presses do, since zero is the null a
+@@ -6594,7 +6632,7 @@ fn thumb(
+       s.length(s.at.inset[3], gpui::fraction(value.clamp(0.0, 1.0)));
+       s.length(s.at.inset[0], gpui_px(0.0));
+       s.length(s.at.size[0], gpui_px(0.0));
+-      s.length(s.at.size[1], gpui_px(THUMB_PX));
++      s.length(s.at.size[1], gpui_px(Shape::now().height));
+    });
+    Some(gpui::push_div(anchor, div))
+ }
+diff --git a/crates/runtime-desktop/src/slider_track.rs b/crates/runtime-desktop/src/slider_track.rs
+index 122e1373..28881a91 100644
+--- a/crates/runtime-desktop/src/slider_track.rs
++++ b/crates/runtime-desktop/src/slider_track.rs
+@@ -26,6 +26,11 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
+    }
+ }
+ 
++/// How thick a theme made the tracks at 100% zoom, `None` for Discord's own.
++pub fn shown() -> Option<f32> {
++   *SHOWN.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
+ /// Makes every track `px` thick at 100% zoom, or as Discord has it for `None`.
+ /// On the UI thread, which is the one that builds sliders.
+ pub fn set(px: Option<f32>) {
+diff --git a/crates/sigs/src/locate/slider_track.rs b/crates/sigs/src/locate/slider_track.rs
+index 7309ced6..0159ffa2 100644
+--- a/crates/sigs/src/locate/slider_track.rs
++++ b/crates/sigs/src/locate/slider_track.rs
+@@ -15,6 +15,9 @@ const HOVERED: (f32, f32) = (6.0, 20.0);
+ const REACH: usize = 0x60;
+ /// How much of the constants around a track's own holds the other sizes.
+ const NEAR: usize = 0x2_0000;
++/// The slider is compiled into several crates, five times at rest and hovered
++/// on 2.0.102204; many more would be something else.
++const MOST: usize = 20;
+ 
+ /// One `movss xmm0, [rip + constant]` of a track's thickness.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+@@ -32,7 +35,13 @@ pub fn slider_track(ix: &Index<'_>) -> Found<Vec<TrackLoad>> {
+    const WIDE: Pattern = Pattern::new(
+       "F3 0F 10 05 ?? ?? ?? ?? F3 0F 11 84 24 ?? ?? ?? ?? F3 0F 10 05 ?? ?? ?? ??",
+    );
+-   let mut loads = [(NARROW, 18), (WIDE, 21)]
++   // The same built into other crates, where the handle comes by a movd.
++   const MOVED: Pattern =
++      Pattern::new("F3 0F 10 05 ?? ?? ?? ?? F3 0F 11 44 24 ?? 66 0F 6E 05 ?? ?? ?? ??");
++   const MOVED_WIDE: Pattern = Pattern::new(
++      "F3 0F 10 05 ?? ?? ?? ?? F3 0F 11 84 24 ?? ?? ?? ?? 66 0F 6E 05 ?? ?? ?? ??",
++   );
++   let mut loads = [(NARROW, 18), (WIDE, 21), (MOVED, 18), (MOVED_WIDE, 21)]
+       .into_iter()
+       .flat_map(|(pattern, handle)| {
+          ix.image
+@@ -58,7 +67,7 @@ pub fn slider_track(ix: &Index<'_>) -> Found<Vec<TrackLoad>> {
+       })
+       .flat_map(|pair| [pair[0].0, pair[1].0])
+       .collect::<Vec<_>>();
+-   if !matches!(tracks.len(), 2 | 4) {
++   if tracks.is_empty() || tracks.len() > MOST {
+       return Err(format!("{} loads of a slider's track", tracks.len()));
+    }
+    Ok(tracks)
+diff --git a/docs/element-rules.md b/docs/element-rules.md
+index 8d1280a8..c379196d 100644
+--- a/docs/element-rules.md
++++ b/docs/element-rules.md
+@@ -64,7 +64,7 @@ The debug shell records the IDs of the containers Discord lays out, and DevTools
+ | `#x:hover` | yes | at the very end, on a container with an ID |
+ | `#x svg`, `#x > node` | yes | an icon, a layout box that is no container |
+ | `#x::text`, `#x::icon`, `#x::image`, `#x::box`, `#x::thumb`, `#x::after`, `#x::before` | yes | what `#x` paints, and elements added first and last among its children |
+-| `Slider ::thumb` | yes | the round handle of a slider: a filled circle as wide as a handle is, painted anywhere inside. It takes what `::box` does, a border of its own, and `width` and `height`, which change around its middle |
++| `#x ::thumb` | yes | the round handle of a slider: a filled circle as wide as a handle is, painted anywhere inside on the line of a track. It takes what `::box` does, a border of its own, and `width` and `height`, which change around its middle; the outline Discord gives it goes |
+ | `*`, `body`, `#app-mount` | no | the token reader's, like `:root`: they hold variables and rules, and a property in them does nothing |
+ | `Avatar` | no | a type name is never what a rule styles |
+ | `dm-list` | no | an ID is written `#dm-list` |
+-- 
+2.98.0
+

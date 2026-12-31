@@ -33,6 +33,7 @@ Copy any file into `~/.local/share/discord-phoenix/sunbird/plugins/` or install 
 - `0022` — `--slider-track-size` and `::thumb` for sliders, muted call buttons in the active colors, bounded heaps and a trim while idle
 - `0023` — call buttons filled at rest; white stays white where one call draws brand and white
 - `0024` — call tiles follow a palette change instead of keeping the old colors
+- `0025` — every slider takes the thick track and upright handle; `::box` corners stay within the box
 
 ## Patches for sunbird-tools/plugins (`fork-plugins/plugins-repo/*.patch`)
 - `0001-mention-avatars-linux.patch` — Linux x86_64 port. Its native library is an asset of the
