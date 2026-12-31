@@ -1,0 +1,910 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lumince <10453497+Lumince@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:09:00 +0000
+Subject: [PATCH] plugins: add fix-spotify-embeds
+
+---
+ README.md                                     |   1 +
+ .../tests/plugins/fix_spotify_embeds.rs       |  13 +
+ crates/plugin-harness/tests/plugins/main.rs   |   1 +
+ crates/runtime-desktop/src/embed_script.rs    | 342 ++++++++++++++++--
+ crates/runtime-desktop/src/holds.rs           |  27 +-
+ crates/runtime-desktop/src/lib.rs             |   1 +
+ crates/runtime/src/capabilities.rs            |   8 +-
+ crates/runtime/src/platform.rs                |   7 +
+ crates/sdk/src/lib.rs                         |   7 +
+ crates/sigs/src/locate.rs                     |  14 +
+ crates/sigs/src/locate/embed_script.rs        |  92 +++++
+ crates/sigs/src/locate/gpui.rs                |   3 +-
+ plugins/Cargo.lock                            |   7 +
+ plugins/Cargo.toml                            |   1 +
+ plugins/fix-spotify-embeds/Cargo.toml         |  11 +
+ plugins/fix-spotify-embeds/src/lib.rs         |  66 ++++
+ 16 files changed, 555 insertions(+), 46 deletions(-)
+ create mode 100644 crates/plugin-harness/tests/plugins/fix_spotify_embeds.rs
+ create mode 100644 plugins/fix-spotify-embeds/Cargo.toml
+ create mode 100644 plugins/fix-spotify-embeds/src/lib.rs
+
+diff --git a/README.md b/README.md
+index b253372..ea1b5c1 100644
+--- a/README.md
++++ b/README.md
+@@ -78,6 +78,7 @@ The bundled plugins live in [`plugins/`](plugins/). CI packs the Rust plugins in
+ | [`dearrow`](plugins/dearrow) | Replaces YouTube titles and thumbnails in embeds using DeArrow |
+ | [`fakenitro`](https://github.com/sunbird-tools/plugins/tree/main/fakenitro) | Sends custom and animated emojis as links, and renders fake emojis, stickers, and GIFs as real ones |
+ | [`fix-embeds`](plugins/fix-embeds) | Rewrites X/Twitter, Instagram, TikTok, and custom links for working embeds |
++| [`fix-spotify-embeds`](plugins/fix-spotify-embeds) | Turns down the Spotify players in chat, which start very loud (Windows and Linux x86-64, off by default) |
+ | [`gif-links`](plugins/gif-links) | Shows the GIFs you send without their address, as the picture alone or with a short name |
+ | [`jump-to-top`](plugins/jump-to-top) | Adds a button to the channel header that jumps to the first message in a channel (desktop, off by default) |
+ | [`keyword-notify`](https://github.com/sunbird-tools/plugins/tree/main/keyword-notify) | Notifies you when someone says one of your keywords or regexes in the servers you pick |
+diff --git a/crates/plugin-harness/tests/plugins/fix_spotify_embeds.rs b/crates/plugin-harness/tests/plugins/fix_spotify_embeds.rs
+new file mode 100644
+index 0000000..72a568b
+--- /dev/null
++++ b/crates/plugin-harness/tests/plugins/fix_spotify_embeds.rs
+@@ -0,0 +1,13 @@
++use phoenix_runtime::Tweak;
++use plugin_harness::scenario;
++
++scenario!(starts_quiet, |app| {
++   assert_eq!(app.tweaks(), [Tweak::SpotifyEmbedVolume(10)]);
++});
++
++scenario!(follows_the_slider, |app| {
++   app.setting("volume").number(35.0);
++   assert_eq!(app.tweaks(), [Tweak::SpotifyEmbedVolume(35)]);
++   app.restart();
++   assert_eq!(app.tweaks(), [Tweak::SpotifyEmbedVolume(35)]);
++});
+diff --git a/crates/plugin-harness/tests/plugins/main.rs b/crates/plugin-harness/tests/plugins/main.rs
+index 68332ea..ac2f031 100644
+--- a/crates/plugin-harness/tests/plugins/main.rs
++++ b/crates/plugin-harness/tests/plugins/main.rs
+@@ -39,6 +39,7 @@ mod example;
+ mod fake_profile_themes;
+ mod favorite_anything;
+ mod fix_embeds;
++mod fix_spotify_embeds;
+ mod font_changer;
+ mod game_activity_toggle;
+ mod gif_links;
+diff --git a/crates/runtime-desktop/src/embed_script.rs b/crates/runtime-desktop/src/embed_script.rs
+index 4428fff..3dc788a 100644
+--- a/crates/runtime-desktop/src/embed_script.rs
++++ b/crates/runtime-desktop/src/embed_script.rs
+@@ -1,39 +1,80 @@
+ //! Lets plugins add to the script Phoenix runs in its embeds' web views, for
+-//! the `youtube-embed-ads` and `youtube-embed-unblock` tweaks.
++//! the `youtube-embed-ads`, `youtube-embed-unblock` and
++//! `spotify-embed-volume-<n>` tweaks.
+ //!
+-//! Phoenix plays `YouTube` embeds in a `WebView2` on Windows and in CEF on
+-//! Linux, and both run its own script before each page's
+-//! ([`phoenix_sigs::locate::embed_script`]). The one call that adds it is
+-//! pointed here, which passes Discord's script with ours after it while a tweak
+-//! is held. The builder keeps the `&'static str`, so each combination is leaked
+-//! once. A change reaches the next embed that opens.
+-
+-use std::sync::{
+-   OnceLock,
+-   atomic::{
+-      AtomicU8,
+-      Ordering,
++//! Phoenix plays `YouTube` and Spotify embeds in a `WebView2` on Windows and in CEF on
++//! Linux, and both run its own script before each page's ([`phoenix_sigs::locate::embed_script`]). The
++//! one call that adds it is pointed here, which passes Discord's script with
++//! ours after it while a tweak is held. The builder keeps the `&'static str`,
++//! so each combination is leaked once. A change reaches the next embed that
++//! opens, except Spotify's volume, which the open ones are told too: the script
++//! in each frame listens for it, and Discord's page around the frame is made to
++//! post it ([`phoenix_sigs::locate::embed_script::EmbedPage`]).
++
++use std::{
++   collections::BTreeMap,
++   ffi::c_void,
++   mem,
++   ptr,
++   sync::{
++      Mutex,
++      OnceLock,
++      PoisonError,
+    },
+ };
+ 
+ use phoenix_hook::image::Image;
+ use phoenix_sigs::locate::embed_script::{
+    self,
++   EmbedPage,
+    EmbedScript,
+ };
+ 
+ /// `with_initialization_script(out, builder, script, len) -> out`.
+ type AddFn = unsafe extern "C" fn(usize, usize, *const u8, usize) -> usize;
+ 
++/// `run(&entity id, script, len, app)`.
++type RunFn = unsafe extern "C" fn(*const EntityId, *const u8, usize, *mut c_void);
++/// `Any::type_id`, `type_id(out, value) -> out`.
++type TypeIdFn = unsafe extern "C" fn(*mut [u8; 16], *const c_void) -> *mut [u8; 16];
++
++/// GPUI's id of an entity, as its map reads it.
++#[repr(C)]
++#[derive(Clone, Copy)]
++struct EntityId {
++   generation: u32,
++   index:      u32,
++}
++
++/// `Any::type_id` in a `dyn Any` vtable, after its drop, size and align.
++const TYPE_ID_AT: usize = 0x18;
++
+ static FOUND: OnceLock<EmbedScript> = OnceLock::new();
++static PAGE: OnceLock<Page> = OnceLock::new();
+ static ORIG: OnceLock<AddFn> = OnceLock::new();
+-/// The tweaks held, [`ADS`] and [`UNBLOCK`].
+-static HELD: AtomicU8 = AtomicU8::new(0);
+-/// Discord's script with ours after it, by [`HELD`].
+-static SCRIPTS: [OnceLock<&'static str>; 4] = [const { OnceLock::new() }; 4];
++static HELD: Mutex<Held> = Mutex::new(Held {
++   ads:     false,
++   unblock: false,
++   spotify: None,
++});
++/// Discord's script with ours after it, by what was held.
++static SCRIPTS: Mutex<BTreeMap<Held, &'static str>> = Mutex::new(BTreeMap::new());
+ 
+-const ADS: u8 = 1;
+-const UNBLOCK: u8 = 2;
++/// An open web view's page, with the addresses resolved.
++struct Page {
++   found:     EmbedPage,
++   run:       RunFn,
++   view_type: [u8; 16],
++}
++
++/// The tweaks held.
++#[derive(Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
++pub struct Held {
++   pub ads:     bool,
++   pub unblock: bool,
++   /// Spotify's volume, as a percentage.
++   pub spotify: Option<u8>,
++}
+ 
+ /// Moves an embed `YouTube` refuses to play on other sites, such as a label's
+ /// music video, to `youtube-nocookie.com`, which plays it.
+@@ -57,6 +98,111 @@ const UNBLOCK_SCRIPT: &str = r"
+   });
+ })();";
+ 
++/// Plays Spotify's embeds at `VOLUME`, which starts each at full volume and has
++/// no control for it. Spotify sets the volume it wants itself, so that is
++/// scaled, as is what it plays without an element. The page around the frame
++/// posts a new volume as `sunbirdVolume`.
++const SPOTIFY_SCRIPT: &str = r"
++(function () {
++  if (!/(^|\.)(spotify\.com|spotifycdn\.com|scdn\.co)$/.test(location.hostname)) return;
++  var volume = VOLUME;
++  var media = HTMLMediaElement.prototype;
++  var native = Object.getOwnPropertyDescriptor(media, 'volume');
++  var wanted = new Map(), routed = new WeakSet(), gains = new Map();
++  function apply(el) {
++    if (!wanted.has(el)) wanted.set(el, native.get.call(el));
++    native.set.call(el, routed.has(el) ? wanted.get(el) : wanted.get(el) * volume);
++  }
++  Object.defineProperty(media, 'volume', {
++    configurable: true,
++    enumerable: native.enumerable,
++    get: function () { return wanted.has(this) ? wanted.get(this) : native.get.call(this); },
++    set: function (value) {
++      native.set.call(this, value);
++      wanted.set(this, native.get.call(this));
++      apply(this);
++    }
++  });
++  var play = media.play;
++  media.play = function () {
++    apply(this);
++    return play.apply(this, arguments);
++  };
++  addEventListener('play', function (e) { if (e.target instanceof HTMLMediaElement) apply(e.target); }, true);
++  if (window.AudioNode && window.AudioContext) {
++    var node = AudioNode.prototype, connect = node.connect, disconnect = node.disconnect;
++    var output = function (to) {
++      if (!(to instanceof AudioDestinationNode) || to.context instanceof OfflineAudioContext) return to;
++      var gain = gains.get(to.context);
++      if (!gain) {
++        gain = to.context.createGain();
++        gain.gain.value = volume;
++        connect.call(gain, to);
++        gains.set(to.context, gain);
++      }
++      return gain;
++    };
++    node.connect = function (to) {
++      var args = Array.prototype.slice.call(arguments);
++      args[0] = output(to);
++      connect.apply(this, args);
++      return to;
++    };
++    node.disconnect = function (to) {
++      var args = Array.prototype.slice.call(arguments);
++      if (args.length) args[0] = output(to);
++      return disconnect.apply(this, args);
++    };
++    var source = AudioContext.prototype.createMediaElementSource;
++    AudioContext.prototype.createMediaElementSource = function (el) {
++      var made = source.apply(this, arguments);
++      routed.add(el);
++      apply(el);
++      return made;
++    };
++  }
++  function set(value) {
++    volume = value;
++    wanted.forEach(function (_, el) { apply(el); });
++    gains.forEach(function (gain) { gain.gain.value = volume; });
++    for (var i = 0; i < frames.length; i++) frames[i].postMessage({sunbirdVolume: volume}, '*');
++  }
++  addEventListener('message', function (e) {
++    var value = e.data && e.data.sunbirdVolume;
++    if (e.source === parent && value >= 0 && value <= 1) set(value);
++  });
++})();";
++
++/// Posts `VOLUME` to the Spotify embed in Discord's page around it.
++const SPOTIFY_POST: &str = r"
++(function () {
++  var f = document.getElementById('p');
++  if (!f || f.tagName !== 'IFRAME' || !/^https:\/\/open\.spotify\.com\//.test(f.src)) return;
++  f.contentWindow.postMessage({sunbirdVolume: VOLUME}, 'https://open.spotify.com');
++})();";
++
++/// `script` with a percentage as the fraction a player takes.
++fn at_volume(script: &str, percent: u8) -> String {
++   script.replace("VOLUME", &(f32::from(percent.min(100)) / 100.0).to_string())
++}
++
++impl Held {
++   /// `discord`'s script with what is held after it.
++   fn script(self, discord: &str) -> String {
++      let mut combined = discord.to_owned();
++      if self.ads {
++         combined.push_str(phoenix_runtime::YOUTUBE_EMBED_ADS);
++      }
++      if self.unblock {
++         combined.push_str(UNBLOCK_SCRIPT);
++      }
++      if let Some(percent) = self.spotify {
++         combined.push_str(&at_volume(SPOTIFY_SCRIPT, percent));
++      }
++      combined
++   }
++}
++
+ /// Points the call adding the embed script here. x86-64 only, where the
+ /// locator reads the script's arguments.
+ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+@@ -85,6 +231,30 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    let _ = ORIG.set(orig);
+    let _ = FOUND.set(found);
+    log::info!("embed script: hooked the call @ {:#x}", found.site);
++   install_page(image, ix);
++}
++
++fn install_page(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::get("embed_script::embed_page", || embed_script::embed_page(ix))
++   {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("embed page: {err}, open Spotify embeds keep their volume");
++         return;
++      },
++   };
++   let Some(view_type) = image
++      .read(found.view_type, 16)
++      .and_then(|bytes| bytes.try_into().ok())
++   else {
++      return;
++   };
++   let _ = PAGE.set(Page {
++      found,
++      // SAFETY: the located function, whose ABI is `RunFn`'s.
++      run: unsafe { mem::transmute::<usize, RunFn>(found.run) },
++      view_type,
++   });
+ }
+ 
+ /// Whether the call is hooked.
+@@ -92,37 +262,137 @@ pub fn hooked() -> bool {
+    FOUND.get().is_some()
+ }
+ 
+-/// Which tweaks are held, for the next embed that opens.
+-pub fn set(ads: bool, unblock: bool) {
+-   HELD.store(
+-      (u8::from(ads) * ADS) | (u8::from(unblock) * UNBLOCK),
+-      Ordering::Release,
++/// Which tweaks are held, for the next embed that opens, and Spotify's volume
++/// for the open ones.
++pub fn set(held: Held) {
++   let before = mem::replace(
++      &mut *HELD.lock().unwrap_or_else(PoisonError::into_inner),
++      held,
+    );
++   if before.spotify == held.spotify {
++      return;
++   }
++   if let Some(page) = PAGE.get() {
++      let script = at_volume(SPOTIFY_POST, held.spotify.unwrap_or(100));
++      // Before Discord has drawn anything, no embed is open.
++      // SAFETY: `with_app` hands over the live App on GPUI's UI thread.
++      crate::redraw::with_app(Box::new(move |app| unsafe { page.run_all(app, &script) }));
++   }
++}
++
++impl Page {
++   /// Runs `script` in the page of every open web view.
++   ///
++   /// # Safety
++   ///
++   /// `app` is the live `App`, exclusively borrowed on GPUI's UI thread.
++   unsafe fn run_all(&self, app: *mut c_void, script: &str) {
++      // SAFETY: forwarded from the caller.
++      for view in unsafe { self.views(app) } {
++         // SAFETY: `view` is a live web view in this App, and the function
++         // copies the script.
++         unsafe { (self.run)(&raw const view, script.as_ptr(), script.len(), app) };
++      }
++   }
++
++   /// # Safety
++   ///
++   /// As for [`Self::run_all`].
++   unsafe fn views(&self, app: *mut c_void) -> Vec<EntityId> {
++      let slots = &self.found.entities;
++      // SAFETY: the located layout of the App's entity map, whose slots up to
++      // its length are initialized.
++      let (data, len) = unsafe {
++         let map = app.cast::<usize>().byte_add(slots.app_entities);
++         (
++            map.byte_add(slots.ptr).cast::<*const u8>().read(),
++            map.byte_add(slots.len).read(),
++         )
++      };
++      if data.is_null() {
++         return Vec::new();
++      }
++      (0..len)
++         .filter_map(|index| {
++            // SAFETY: slot `index` is one of the map's, and one that is not
++            // vacant holds a `Box<dyn Any>`.
++            unsafe {
++               let slot = data.add(index * slots.stride);
++               if slot.add(slots.vacant).read() & slots.vacant_mask != 0 {
++                  return None;
++               }
++               let [value, vtable] = slot.add(self.found.value).cast::<[usize; 2]>().read();
++               if value == 0 || vtable == 0 {
++                  return None;
++               }
++               let type_id = ptr::with_exposed_provenance::<TypeIdFn>(vtable + TYPE_ID_AT).read();
++               let mut id = [0; 16];
++               type_id(&raw mut id, ptr::with_exposed_provenance(value));
++               (id == self.view_type).then_some(EntityId {
++                  generation: slot.add(slots.generation).cast::<u32>().read(),
++                  index:      u32::try_from(index).ok()?,
++               })
++            }
++         })
++         .collect()
++   }
+ }
+ 
+ unsafe extern "C" fn add(out: usize, builder: usize, script: *const u8, len: usize) -> usize {
+    let orig = *ORIG.wait();
+-   let held = HELD.load(Ordering::Acquire);
++   let held = *HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    let ours = FOUND
+       .get()
+-      .filter(|found| held != 0 && script.addr() == found.script && len == found.len)
++      .filter(|found| {
++         held != Held::default() && script.addr() == found.script && len == found.len
++      })
+       .and_then(|_| {
+          // SAFETY: the located script's text, `len` bytes in the image.
+          let discord = unsafe { std::slice::from_raw_parts(script, len) };
+          let discord = std::str::from_utf8(discord).ok()?;
+-         Some(*SCRIPTS[usize::from(held)].get_or_init(|| {
+-            let mut combined = discord.to_owned();
+-            if held & ADS != 0 {
+-               combined.push_str(phoenix_runtime::YOUTUBE_EMBED_ADS);
+-            }
+-            if held & UNBLOCK != 0 {
+-               combined.push_str(UNBLOCK_SCRIPT);
+-            }
+-            Box::leak(combined.into_boxed_str())
+-         }))
++         let mut scripts = SCRIPTS.lock().unwrap_or_else(PoisonError::into_inner);
++         Some(
++            *scripts
++               .entry(held)
++               .or_insert_with(|| Box::leak(held.script(discord).into_boxed_str())),
++         )
+       });
+    let (script, len) = ours.map_or((script, len), |ours| (ours.as_ptr(), ours.len()));
+    // SAFETY: Discord's own arguments, or ours in place of its script, which
+    // is leaked, so the builder can borrow it for good.
+    unsafe { orig(out, builder, script, len) }
+ }
++
++#[cfg(test)]
++mod tests {
++   use super::{
++      Held,
++      SPOTIFY_POST,
++      at_volume,
++   };
++
++   #[test]
++   fn posts_the_volume_as_a_fraction() {
++      let script = at_volume(SPOTIFY_POST, 40);
++      assert!(script.contains("{sunbirdVolume: 0.4}"));
++      assert!(!script.contains("VOLUME"));
++   }
++
++   #[test]
++   fn adds_only_what_is_held() {
++      let spotify = Held {
++         spotify: Some(5),
++         ..Held::default()
++      };
++      let script = spotify.script("discord();");
++      assert!(script.starts_with("discord();"));
++      assert!(script.contains("var volume = 0.05;"));
++      assert!(!script.contains("youtube"));
++
++      let ads = Held {
++         ads: true,
++         ..Held::default()
++      };
++      assert!(!ads.script("").contains("spotify"));
++   }
++}
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index ccd813e..50be3a6 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -96,6 +96,8 @@ pub enum Hold {
+    YoutubeEmbedUnblock,
+    /// Avatars, icons and banners always move ([`crate::animated_images`]).
+    AnimateImages,
++   /// Spotify embeds play at this volume ([`crate::embed_script`]).
++   SpotifyEmbedVolume(u8),
+ }
+ 
+ struct Held {
+@@ -154,6 +156,7 @@ impl Hold {
+          Self::YoutubeEmbedAds => "YouTube embed ads",
+          Self::YoutubeEmbedUnblock => "refused YouTube embeds",
+          Self::AnimateImages => "always animated images",
++         Self::SpotifyEmbedVolume(_) => "Spotify embed volume",
+       }
+    }
+ }
+@@ -304,9 +307,11 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::HiddenRow(_) => composer::buttons::ids_hooked(),
+       Hold::HiddenCount(_) | Hold::CallIdleOff(_) | Hold::NoF1 => true,
+       #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+-      Hold::YoutubeEmbedAds | Hold::YoutubeEmbedUnblock => crate::embed_script::hooked(),
++      Hold::YoutubeEmbedAds | Hold::YoutubeEmbedUnblock | Hold::SpotifyEmbedVolume(_) => {
++         crate::embed_script::hooked()
++      },
+       #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
+-      Hold::YoutubeEmbedAds | Hold::YoutubeEmbedUnblock => false,
++      Hold::YoutubeEmbedAds | Hold::YoutubeEmbedUnblock | Hold::SpotifyEmbedVolume(_) => false,
+       #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+       Hold::AnimateImages => crate::animated_images::ready(),
+       #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
+@@ -407,7 +412,8 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::CallIdleOff(_)
+          | Hold::YoutubeEmbedAds
+          | Hold::YoutubeEmbedUnblock
+-         | Hold::AnimateImages => {},
++         | Hold::AnimateImages
++         | Hold::SpotifyEmbedVolume(_) => {},
+       }
+       false
+    });
+@@ -539,12 +545,19 @@ fn apply(held: &[Held]) {
+    }));
+    phoenix_ui_desktop::take_f1(held.iter().any(|entry| entry.hold == Hold::NoF1));
+    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+-   crate::embed_script::set(
+-      held.iter().any(|entry| entry.hold == Hold::YoutubeEmbedAds),
+-      held
++   crate::embed_script::set(crate::embed_script::Held {
++      ads:     held.iter().any(|entry| entry.hold == Hold::YoutubeEmbedAds),
++      unblock: held
+          .iter()
+          .any(|entry| entry.hold == Hold::YoutubeEmbedUnblock),
+-   );
++      spotify: held.iter().rev().find_map(|entry| {
++         if let Hold::SpotifyEmbedVolume(percent) = entry.hold {
++            Some(percent)
++         } else {
++            None
++         }
++      }),
++   });
+    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+    crate::animated_images::enable(held.iter().any(|entry| entry.hold == Hold::AnimateImages));
+ }
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 329a2e4..ae31814 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -1554,6 +1554,7 @@ impl Platform for Desktop {
+          Tweak::YoutubeEmbedAds => Hold::YoutubeEmbedAds,
+          Tweak::YoutubeEmbedUnblock => Hold::YoutubeEmbedUnblock,
+          Tweak::AnimateImages => Hold::AnimateImages,
++         Tweak::SpotifyEmbedVolume(percent) => Hold::SpotifyEmbedVolume(percent),
+       };
+       holds::take(plugin, hold)
+          .map(Holding::Tweak)
+diff --git a/crates/runtime/src/capabilities.rs b/crates/runtime/src/capabilities.rs
+index 846c5bc..aa60ab8 100644
+--- a/crates/runtime/src/capabilities.rs
++++ b/crates/runtime/src/capabilities.rs
+@@ -153,7 +153,8 @@ impl TryFrom<Tweak> for MobileTweak {
+          | Tweak::VoiceMessageSpectrum
+          | Tweak::VoiceMessageWave
+          | Tweak::YoutubeEmbedUnblock
+-         | Tweak::AnimateImages => Err(UiRefusal::NotOnThisPlatform),
++         | Tweak::AnimateImages
++         | Tweak::SpotifyEmbedVolume(_) => Err(UiRefusal::NotOnThisPlatform),
+       }
+    }
+ }
+@@ -186,6 +187,7 @@ impl Tweak {
+          | Self::YoutubeEmbedAds
+          | Self::YoutubeEmbedUnblock
+          | Self::AnimateImages
++         | Self::SpotifyEmbedVolume(_)
+             if arch != "x86_64" || !matches!(os, "windows" | "linux") =>
+          {
+             Err(UiRefusal::NotOnThisPlatform)
+@@ -207,7 +209,9 @@ impl Tweak {
+          Self::QuickReactions(count) if !(1..=Self::MAX_QUICK_REACTIONS).contains(&count) => {
+             Err(UiRefusal::Failed)
+          },
+-         Self::SoundVolume(percent) if percent > 100 => Err(UiRefusal::Failed),
++         Self::SoundVolume(percent) | Self::SpotifyEmbedVolume(percent) if percent > 100 => {
++            Err(UiRefusal::Failed)
++         },
+          Self::IdleTimeout(_) if os != "windows" => Err(UiRefusal::NotOnThisPlatform),
+          Self::IdleTimeout(minutes) if (1..Self::DISCORD_IDLE_MINUTES).contains(&minutes) => {
+             Err(UiRefusal::Failed)
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 07d34f7..984e64d 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -268,6 +268,9 @@ pub enum Tweak {
+    /// Avatars, server icons and banners that can move always do, not only under
+    /// the pointer. x86-64 Windows and Linux only.
+    AnimateImages,
++   /// Spotify embeds play at this percentage of their volume. x86-64 Windows and
++   /// Linux only.
++   SpotifyEmbedVolume(u8),
+    /// Away this many minutes without input, Discord goes idle; 0 never.
+    IdleTimeout(u16),
+    /// The bars of a voice message that plays are as tall as each pitch is loud.
+@@ -357,6 +360,7 @@ const SOUND_VOLUME: &str = "sound-volume-";
+ /// The name of [`Tweak::SilenceAlert`] before its message's id.
+ const SILENCE_ALERT: &str = "silence-alert-";
+ const IDLE_TIMEOUT: &str = "idle-timeout-";
++const SPOTIFY_EMBED_VOLUME: &str = "spotify-embed-volume-";
+ 
+ /// The names wasm plugins take tweaks by, in `tweaks.take`.
+ impl FromStr for Tweak {
+@@ -423,6 +427,9 @@ impl FromStr for Tweak {
+             if let Some(message) = name.strip_prefix(SILENCE_ALERT) {
+                return message.parse().map(Self::SilenceAlert).map_err(drop);
+             }
++            if let Some(percent) = name.strip_prefix(SPOTIFY_EMBED_VOLUME) {
++               return percent.parse().map(Self::SpotifyEmbedVolume).map_err(drop);
++            }
+             if let Some(minutes) = name.strip_prefix(IDLE_TIMEOUT) {
+                return minutes.parse().map(Self::IdleTimeout).map_err(drop);
+             }
+diff --git a/crates/sdk/src/lib.rs b/crates/sdk/src/lib.rs
+index ba0a794..d3cede3 100644
+--- a/crates/sdk/src/lib.rs
++++ b/crates/sdk/src/lib.rs
+@@ -292,6 +292,13 @@ pub fn quick_reactions(count: u8) -> String {
+    format!("quick-reactions-{count}")
+ }
+ 
++/// The `tweaks.take` name that plays Spotify embeds at `percent` (0 to 100) of
++/// their volume on x86-64 Windows and Linux. The last one taken wins.
++#[must_use]
++pub fn spotify_embed_volume(percent: u8) -> String {
++   format!("spotify-embed-volume-{percent}")
++}
++
+ /// The `tweaks.take` name that plays Discord's own sounds (notifications,
+ /// calls, mutes, not voice or video) at `percent` (0 to 100) of their volume
+ /// on Desktop. The lowest any plugin holds wins.
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 2fb53bc..eff1a22 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -1086,6 +1086,20 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "embed page",
++      families: DESKTOP,
++      run:      |ix| {
++         on_profiles_target(ix, || {
++            // Without it the volume reaches only the next embed.
++            if ix.text(embed_script::PAUSE).is_empty() {
++               return Ok("this build doesn't pause embeds".to_owned());
++            }
++            embed_script::embed_page(ix).map(|found| format!("{found:x?}"))
++         })
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "unloaded user check",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/embed_script.rs b/crates/sigs/src/locate/embed_script.rs
+index 80d51e1..b1baca7 100644
+--- a/crates/sigs/src/locate/embed_script.rs
++++ b/crates/sigs/src/locate/embed_script.rs
+@@ -11,8 +11,13 @@ use crate::{
+    Found,
+    index::{
+       Index,
++      Native,
+       Op,
+    },
++   locate::gpui::{
++      EntitySlots,
++      entity_slots,
++   },
+    one,
+ };
+ 
+@@ -22,6 +27,8 @@ const START: &[u8] = b"(function () {\n  if (!/(^|\\.)tiktok\\.com$/.test(locati
+ const END: &[u8] = b"})();";
+ /// The script is about a kilobyte long.
+ const MAX_LEN: usize = 0x1000;
++/// The script Phoenix runs in an embed's page to pause it.
++pub const PAUSE: &[u8] = b"if (typeof window.discordMediaPause === 'function') window.discordMediaPause();";
+ /// How many steps after its address the call adding it comes.
+ const CALL_WITHIN: usize = 6;
+ 
+@@ -92,3 +99,88 @@ pub fn embed_script(ix: &Index<'_>) -> Found<EmbedScript> {
+       len,
+    })
+ }
++
++/// Runs a script in the page of a web view that is already open.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct EmbedPage {
++   /// `fn(view: &EntityId, script: *const u8, len: usize, app)`. Panics unless
++   /// the entity is a live web view.
++   pub run:       usize,
++   /// The 16-byte `TypeId` of a web view.
++   pub view_type: usize,
++   /// Where the views are among GPUI's entities.
++   pub entities:  EntitySlots,
++   /// The entity's `Box<dyn Any>` in its slot.
++   pub value:     usize,
++}
++
++/// Locates [`EmbedPage`]: the call after the load of the script pausing an
++/// embed, and the type its callee checks the entity for.
++pub fn embed_page(ix: &Index<'_>) -> Found<EmbedPage> {
++   let func = ix.literal(PAUSE).one("embed pause")?;
++   let texts = ix.text(PAUSE);
++   let steps = func.steps();
++   let load = steps
++      .iter()
++      .position(|step| matches!(step.op, Op::Addr { target, .. } if texts.contains(&target)))
++      .ok_or("embed pause script is not loaded")?;
++   let run = steps[load..]
++      .iter()
++      .take(CALL_WITHIN)
++      .find_map(|step| {
++         if let Op::Call(target) = step.op {
++            Some(target)
++         } else {
++            None
++         }
++      })
++      .ok_or("embed pause script reaches no call")?;
++   // Windows checks the page first and jumps to the rest.
++   let checks = ix.func(run)?;
++   let rest = checks.steps().iter().find_map(|step| match step.op {
++      Op::Jump(target) if !(checks.start..checks.end).contains(&target) => ix.func(target).ok(),
++      _ => None,
++   });
++   let types = rest
++      .unwrap_or(checks)
++      .steps()
++      .iter()
++      .filter_map(|step| match (step.op, step.native) {
++         (
++            Op::Global {
++               target,
++               store: false,
++            },
++            Native::X86(iced_x86::Mnemonic::Pcmpeqb),
++         ) => Some(target),
++         _ => None,
++      })
++      .collect::<Vec<_>>();
++   let view_type = one("web view type", &types)?;
++   let entities = entity_slots(ix)?;
++   let get = super::fields::text_fields(ix)?.entity_map_get;
++   // The pointer and vtable are the last thing read before it returns them.
++   let loads = ix
++      .func(get)?
++      .steps()
++      .iter()
++      .filter_map(|step| match step.op {
++         Op::Load {
++            offset, size: 8, ..
++         } => usize::try_from(offset).ok(),
++         _ => None,
++      })
++      .collect::<Vec<_>>();
++   let value = loads
++      .array_windows()
++      .rev()
++      .find(|[data, vtable]| *vtable == data + 8 && vtable + 8 <= entities.stride)
++      .map(|[data, _]| *data)
++      .ok_or("an entity's slot holds no pointer and vtable")?;
++   Ok(EmbedPage {
++      run,
++      view_type,
++      entities,
++      value,
++   })
++}
+diff --git a/crates/sigs/src/locate/gpui.rs b/crates/sigs/src/locate/gpui.rs
+index 4ebf0d2..840fd59 100644
+--- a/crates/sigs/src/locate/gpui.rs
++++ b/crates/sigs/src/locate/gpui.rs
+@@ -2082,7 +2082,8 @@ fn finishes_update(ix: &Index<'_>, finish: usize, app: &Expr, depth: isize) -> b
+    loads && decrements
+ }
+ 
+-fn entity_slots(ix: &Index<'_>) -> Found<EntitySlots> {
++/// Where an `App` keeps its entities.
++pub fn entity_slots(ix: &Index<'_>) -> Found<EntitySlots> {
+    let fields = super::fields::text_fields(ix)?;
+    let steps = ix.func(fields.entity_map_get)?.flat_steps();
+    let arg = |i| ix.isa.arg(i).map(Expr::Arg).ok_or("EntityMap ABI");
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index 0604a1a..cb0ba15 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -270,6 +270,13 @@ dependencies = [
+  "sunbird-sdk",
+ ]
+ 
++[[package]]
++name = "fix-spotify-embeds"
++version = "1.0.0"
++dependencies = [
++ "sunbird-sdk",
++]
++
+ [[package]]
+ name = "foldhash"
+ version = "0.2.0"
+diff --git a/plugins/Cargo.toml b/plugins/Cargo.toml
+index 3cd326f..da7435b 100644
+--- a/plugins/Cargo.toml
++++ b/plugins/Cargo.toml
+@@ -34,6 +34,7 @@ members  = [
+   "fake-profile-themes",
+   "favorite-anything",
+   "fix-embeds",
++  "fix-spotify-embeds",
+   "font-changer",
+   "game-activity-toggle",
+   "gif-links",
+diff --git a/plugins/fix-spotify-embeds/Cargo.toml b/plugins/fix-spotify-embeds/Cargo.toml
+new file mode 100644
+index 0000000..a4a6121
+--- /dev/null
++++ b/plugins/fix-spotify-embeds/Cargo.toml
+@@ -0,0 +1,11 @@
++[package]
++name              = "fix-spotify-embeds"
++version           = "1.0.0"
++edition.workspace = true
++publish.workspace = true
++
++[lib]
++crate-type = [ "cdylib" ]
++
++[dependencies]
++sunbird-sdk = { workspace = true }
+diff --git a/plugins/fix-spotify-embeds/src/lib.rs b/plugins/fix-spotify-embeds/src/lib.rs
+new file mode 100644
+index 0000000..9ee468d
+--- /dev/null
++++ b/plugins/fix-spotify-embeds/src/lib.rs
+@@ -0,0 +1,66 @@
++//! Sets the volume of Spotify's players in chat, a port of FixSpotifyEmbeds
++//! for Vencord.
++
++use std::cell::RefCell;
++
++use sunbird::plugin::{
++   log::{
++      Level,
++      write,
++   },
++   tweaks::{
++      Held,
++      take,
++   },
++};
++
++#[derive(sunbird_sdk::Settings)]
++struct Options {
++   #[setting(
++      key = "volume",
++      title = "Volume",
++      description = "How loud Spotify players in chat are, in percent. Above 10 is very loud. \
++                     A player that is already open changes too",
++      default = 10.0,
++      min = 0.0,
++      max = 100.0,
++      step = 1.0
++   )]
++   volume: f64,
++}
++
++thread_local! {
++   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
++}
++
++fn apply(volume: f64) {
++   let percent = volume.round().clamp(0.0, 100.0) as u8;
++   match take(&sunbird_sdk::spotify_embed_volume(percent)) {
++      // The new hold goes in before the old one drops.
++      Ok(held) => HELD.set(Some(held)),
++      Err(err) => write(Level::Warn, &format!("Spotify embeds: {}", err.name())),
++   }
++}
++
++struct FixSpotifyEmbeds;
++
++#[sunbird_sdk::plugin(
++   platform: ["windows-x86_64", "linux-x86_64"],
++   settings: Options,
++   grants: [],
++   description: "Turns down the Spotify players in chat, which start very loud",
++   version: "1.0.0",
++   author: "Lumince",
++   enabled: false,
++   min_sunbird: "2026.12.30.1209",
++)]
++impl Plugin for FixSpotifyEmbeds {
++   async fn init() -> Result<(), String> {
++      apply(Options::load().volume);
++      Ok(())
++   }
++
++   async fn setting_changed(_key: OptionsKey, options: Options) {
++      apply(options.volume);
++   }
++}

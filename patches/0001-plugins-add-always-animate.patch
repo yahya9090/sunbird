@@ -1,0 +1,800 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lumince <10453497+Lumince@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 12:09:00 +0000
+Subject: [PATCH] plugins: add always-animate
+
+---
+ README.md                                     |   1 +
+ .../tests/plugins/always_animate.rs           |  11 +
+ crates/plugin-harness/tests/plugins/main.rs   |   1 +
+ crates/runtime-desktop/src/animated_images.rs | 301 ++++++++++++++++++
+ crates/runtime-desktop/src/holds.rs           |  12 +-
+ crates/runtime-desktop/src/lib.rs             |   5 +
+ crates/runtime/src/capabilities.rs            |   4 +-
+ crates/runtime/src/platform.rs                |   4 +
+ crates/sdk/src/lib.rs                         |   3 +
+ crates/sigs/src/locate.rs                     |  14 +
+ crates/sigs/src/locate/animated_images.rs     | 162 ++++++++++
+ plugins/Cargo.lock                            |   7 +
+ plugins/Cargo.toml                            |   1 +
+ plugins/always-animate/Cargo.toml             |  11 +
+ plugins/always-animate/src/lib.rs             |  34 ++
+ 15 files changed, 569 insertions(+), 2 deletions(-)
+ create mode 100644 crates/plugin-harness/tests/plugins/always_animate.rs
+ create mode 100644 crates/runtime-desktop/src/animated_images.rs
+ create mode 100644 crates/sigs/src/locate/animated_images.rs
+ create mode 100644 plugins/always-animate/Cargo.toml
+ create mode 100644 plugins/always-animate/src/lib.rs
+
+diff --git a/README.md b/README.md
+index 3252901..b253372 100644
+--- a/README.md
++++ b/README.md
+@@ -122,6 +122,7 @@ The bundled plugins live in [`plugins/`](plugins/). CI packs the Rust plugins in
+ 
+ | Plugin | What it does |
+ |---|---|
++| [`always-animate`](plugins/always-animate) | Plays animated avatars, decorations, server icons and banners all the time, not only while you hover them (Windows and Linux x86-64, off by default) |
+ | [`always-expand-roles`](plugins/always-expand-roles) | Always expands the role list in profile popouts (Desktop) |
+ | [`audio-spectrum`](plugins/audio-spectrum) | Shows a live spectrum, waveform or both on playing voice messages (Windows and Linux x86-64) |
+ | [`better-folders`](plugins/better-folders) | Shows open folders in a sidebar, opens or closes them as you switch servers, and offers plain or custom folder icons (Desktop) |
+diff --git a/crates/plugin-harness/tests/plugins/always_animate.rs b/crates/plugin-harness/tests/plugins/always_animate.rs
+new file mode 100644
+index 0000000..3451642
+--- /dev/null
++++ b/crates/plugin-harness/tests/plugins/always_animate.rs
+@@ -0,0 +1,11 @@
++use phoenix_runtime::Tweak;
++use plugin_harness::scenario;
++
++scenario!(animates_every_image, |app| {
++   assert_eq!(app.tweaks(), [Tweak::AnimateImages]);
++});
++
++scenario!(leaves_them_still_with_the_plugin_off, |app| {
++   app.turn(false);
++   assert_eq!(app.tweaks(), []);
++});
+diff --git a/crates/plugin-harness/tests/plugins/main.rs b/crates/plugin-harness/tests/plugins/main.rs
+index 049ca13..68332ea 100644
+--- a/crates/plugin-harness/tests/plugins/main.rs
++++ b/crates/plugin-harness/tests/plugins/main.rs
+@@ -6,6 +6,7 @@
+ //! `scripts/test-plugins.nu` sets up.
+ 
+ mod active_account_badge;
++mod always_animate;
+ mod always_expand_roles;
+ mod always_super;
+ mod anonymise_file_names;
+diff --git a/crates/runtime-desktop/src/animated_images.rs b/crates/runtime-desktop/src/animated_images.rs
+new file mode 100644
+index 0000000..71d3e84
+--- /dev/null
++++ b/crates/runtime-desktop/src/animated_images.rs
+@@ -0,0 +1,301 @@
++//! Avatars, icons and other pictures that move all the time for the
++//! `animate-images` tweak, where Discord moves them only under the pointer.
++//!
++//! Some ask whether the pointer has been on them long enough, and are told so.
++//! The ones in messages are handed a still picture's address, which is turned
++//! into the moving one's while the picture renders
++//! ([`phoenix_sigs::locate::animated_images`]). The server list gets a moving
++//! icon's address where it asks for a still one's. Discord still stops them all
++//! while its window is in the background, and where its performance settings
++//! freeze them.
++
++use std::{
++   ffi::c_void,
++   mem,
++   panic::{
++      self,
++      AssertUnwindSafe,
++   },
++   ptr,
++   slice,
++   str,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
++};
++
++use phoenix_hook::image::Image;
++use phoenix_sigs::locate::animated_images::ADDRESS_AT;
++
++use crate::gpui::{
++   SharedString,
++   intern_str,
++};
++
++/// `plays(state, delay, played by, window, app)`.
++type PlaysFn =
++   unsafe extern "C" fn(*const c_void, *const c_void, u8, *mut c_void, *mut c_void) -> bool;
++/// `render(out, &picture, bool, ...)`.
++type RenderFn =
++   unsafe extern "C" fn(usize, *mut u8, usize, usize, usize, usize, usize, usize) -> usize;
++
++/// `icon(out, server, size, scale, moving, app)`, where `out` is an
++/// `Option<String>` whose first word is [`NO_ICON`] for none.
++type IconFn = unsafe extern "C" fn(*mut usize, usize, f32, f32, bool, usize) -> *mut usize;
++
++/// `picture(picture, kind) -> picture`.
++type PictureFn = unsafe extern "C" fn(*mut c_void, u8) -> *mut c_void;
++/// `moves(picture, moves) -> picture`.
++type MovesFn = unsafe extern "C" fn(*mut c_void, bool) -> *mut c_void;
++
++const NO_ICON: usize = usize::MAX;
++
++static PLAYS: OnceLock<PlaysFn> = OnceLock::new();
++static RENDER: OnceLock<RenderFn> = OnceLock::new();
++/// Where a picture keeps whether it moves.
++static MOVES_AT: OnceLock<usize> = OnceLock::new();
++static ICON: OnceLock<IconFn> = OnceLock::new();
++static PICTURE: OnceLock<PictureFn> = OnceLock::new();
++static MOVES: OnceLock<MovesFn> = OnceLock::new();
++/// Whether the server whose icon is being drawn got a moving address.
++static ICON_MOVES: AtomicBool = AtomicBool::new(false);
++static ON: AtomicBool = AtomicBool::new(false);
++
++const CDN: &str = "https://cdn.discordapp.com/";
++const MOVING: &str = "&animated=true";
++/// Where avatar decorations and nameplates are, each a `static` and an
++/// `animated` file.
++const SHOP: &str = "media/v1/collectibles-shop/";
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::get("animated_images::animated_images", || {
++      phoenix_sigs::locate::animated_images::animated_images(ix)
++   }) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("animated images: {err}");
++         return;
++      },
++   };
++   // SAFETY: runs before Discord's threads; the detour has the function's ABI
++   // and forwards every argument.
++   if let Some(plays) = unsafe {
++      crate::hook::<PlaysFn>(
++         image,
++         found.hover_plays,
++         plays_detour as *const () as usize,
++         "animated images: hover hook failed",
++      )
++   } {
++      let _ = PLAYS.set(plays);
++   }
++   let _ = MOVES_AT.set(found.moves_at);
++   // SAFETY: as above.
++   if let Some(render) = unsafe {
++      crate::hook::<RenderFn>(
++         image,
++         found.render,
++         render_detour as *const () as usize,
++         "animated images: render hook failed",
++      )
++   } {
++      let _ = RENDER.set(render);
++   }
++   let icon = match crate::located::get("animated_images::server_icon", || {
++      phoenix_sigs::locate::animated_images::server_icon(ix)
++   }) {
++      Ok(icon) => icon,
++      Err(err) => {
++         log::warn!("animated server icons: {err}");
++         return;
++      },
++   };
++   // SAFETY: the function's ABI is `MovesFn`'s.
++   let _ = MOVES.set(unsafe { mem::transmute::<usize, MovesFn>(icon.moves) });
++   // SAFETY: as above, for the one call.
++   if let Some(picture) = unsafe {
++      crate::hook_call::<PictureFn>(
++         image,
++         icon.picture,
++         picture_detour as *const () as usize,
++         "animated images: server picture hook failed",
++      )
++   } {
++      let _ = PICTURE.set(picture);
++   } else {
++      return;
++   }
++   // SAFETY: as above.
++   if let Some(address) = unsafe {
++      crate::hook_call::<IconFn>(
++         image,
++         icon.address,
++         icon_detour as *const () as usize,
++         "animated images: server icon hook failed",
++      )
++   } {
++      let _ = ICON.set(address);
++   }
++}
++
++pub fn ready() -> bool {
++   PLAYS.get().is_some() && RENDER.get().is_some()
++}
++
++pub fn enable(on: bool) {
++   ON.store(on, Ordering::Relaxed);
++}
++
++unsafe extern "C" fn plays_detour(
++   state: *const c_void,
++   delay: *const c_void,
++   by: u8,
++   window: *mut c_void,
++   app: *mut c_void,
++) -> bool {
++   if ON.load(Ordering::Relaxed) {
++      return true;
++   }
++   // SAFETY: forwards the function's own arguments.
++   unsafe { PLAYS.wait()(state, delay, by, window, app) }
++}
++
++unsafe extern "C" fn icon_detour(
++   out: *mut usize,
++   server: usize,
++   size: f32,
++   scale: f32,
++   moving: bool,
++   app: usize,
++) -> *mut usize {
++   let icon = ICON.wait();
++   let mut moves = false;
++   if ON.load(Ordering::Relaxed) {
++      // SAFETY: the same call Discord makes while the pointer is on the server.
++      // It always writes `out`, and none has nothing to drop.
++      moves = unsafe {
++         icon(out, server, size, scale, true, app);
++         out.read() != NO_ICON
++      };
++   }
++   ICON_MOVES.store(moves, Ordering::Relaxed);
++   if moves {
++      return out;
++   }
++   // SAFETY: forwards the function's own arguments.
++   unsafe { icon(out, server, size, scale, moving, app) }
++}
++
++unsafe extern "C" fn picture_detour(picture: *mut c_void, kind: u8) -> *mut c_void {
++   // SAFETY: forwards the function's own arguments, and marks the picture the
++   // way Discord does while the pointer is on the server.
++   unsafe {
++      let picture = PICTURE.wait()(picture, kind);
++      if ICON_MOVES.load(Ordering::Relaxed) {
++         MOVES.wait()(picture, true)
++      } else {
++         picture
++      }
++   }
++}
++
++unsafe extern "C" fn render_detour(
++   out: usize,
++   picture: *mut u8,
++   a: usize,
++   b: usize,
++   c: usize,
++   d: usize,
++   e: usize,
++   f: usize,
++) -> usize {
++   let render = RENDER.wait();
++   let moves_at = *MOVES_AT.wait();
++   let moving = if ON.load(Ordering::Relaxed) {
++      // SAFETY: Discord's own picture, live for the call.
++      panic::catch_unwind(AssertUnwindSafe(|| unsafe { moving(picture, moves_at) }))
++         .ok()
++         .flatten()
++   } else {
++      None
++   };
++   let Some(address) = moving else {
++      // SAFETY: forwards the render's own arguments.
++      return unsafe { render(out, picture, a, b, c, d, e, f) };
++   };
++   // SAFETY: only the UI thread touches a picture, and its render only reads
++   // it. The still address goes back before anything could drop it, and the
++   // moving one is static, so a copy the render keeps outlives this.
++   unsafe {
++      let at = picture.add(ADDRESS_AT).cast::<SharedString>();
++      let still = ptr::replace(at, SharedString::from_static(address));
++      picture.add(moves_at).write(1);
++      let result = render(out, picture, a, b, c, d, e, f);
++      picture.add(moves_at).write(0);
++      at.write(still);
++      result
++   }
++}
++
++/// The moving address of a still picture that has one.
++///
++/// # Safety
++/// `picture` is a live picture as its render takes one, with whether it moves
++/// at `moves_at`.
++unsafe fn moving(picture: *const u8, moves_at: usize) -> Option<&'static str> {
++   // SAFETY: the located bool and string are within the picture.
++   let address = unsafe {
++      if picture.add(moves_at).read() != 0 {
++         return None;
++      }
++      let (text, len) = SharedString::text_at(picture.add(ADDRESS_AT))?;
++      str::from_utf8(slice::from_raw_parts(text, len)).ok()?
++   };
++   moving_address(address).map(|address| intern_str(&address))
++}
++
++/// Discord names an asset that moves with a hash that starts with `a_`. What
++/// its shop sells has both files whether it moves or not.
++fn moving_address(still: &str) -> Option<String> {
++   let path = still.strip_prefix(CDN)?;
++   if let Some(item) = path.strip_prefix(SHOP) {
++      let item = item.strip_suffix("/static")?;
++      return Some(format!("{CDN}{SHOP}{item}/animated"));
++   }
++   let (path, query) = path.split_once('?')?;
++   let (_, file) = path.rsplit_once('/')?;
++   (file.starts_with("a_") && file.ends_with(".webp") && !query.contains("animated="))
++      .then(|| format!("{still}{MOVING}"))
++}
++
++#[cfg(test)]
++mod tests {
++   use super::moving_address;
++
++   #[test]
++   fn only_moving_assets_get_a_moving_address() {
++      let still = "https://cdn.discordapp.com/avatars/1/a_2f.webp?size=80";
++      assert_eq!(
++         moving_address(still),
++         Some(format!("{still}&animated=true"))
++      );
++      assert_eq!(
++         moving_address("https://cdn.discordapp.com/media/v1/collectibles-shop/1/static").as_deref(),
++         Some("https://cdn.discordapp.com/media/v1/collectibles-shop/1/animated")
++      );
++      for other in [
++         "https://cdn.discordapp.com/media/v1/collectibles-shop/1/animated",
++         "https://cdn.discordapp.com/avatars/1/2f.webp?size=80",
++         "https://cdn.discordapp.com/avatars/1/a_2f.webp?size=80&animated=true",
++         "https://cdn.discordapp.com/icons/1/a_2f.png?size=80",
++         "https://media.discordapp.net/attachments/1/2/a_photo.webp?ex=1",
++         "emoji/1f4af.svg",
++      ] {
++         assert_eq!(moving_address(other), None, "{other}");
++      }
++   }
++}
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 3cdecfc..ccd813e 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -94,6 +94,8 @@ pub enum Hold {
+    /// Refused `YouTube` embeds reopen on `youtube-nocookie.com`
+    /// ([`crate::embed_script`]).
+    YoutubeEmbedUnblock,
++   /// Avatars, icons and banners always move ([`crate::animated_images`]).
++   AnimateImages,
+ }
+ 
+ struct Held {
+@@ -151,6 +153,7 @@ impl Hold {
+          Self::VoiceSpectrum | Self::VoiceWave => "voice messages",
+          Self::YoutubeEmbedAds => "YouTube embed ads",
+          Self::YoutubeEmbedUnblock => "refused YouTube embeds",
++         Self::AnimateImages => "always animated images",
+       }
+    }
+ }
+@@ -304,6 +307,10 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::YoutubeEmbedAds | Hold::YoutubeEmbedUnblock => crate::embed_script::hooked(),
+       #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
+       Hold::YoutubeEmbedAds | Hold::YoutubeEmbedUnblock => false,
++      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
++      Hold::AnimateImages => crate::animated_images::ready(),
++      #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
++      Hold::AnimateImages => false,
+    };
+    note(owner, &hold, taken);
+    if !taken {
+@@ -399,7 +406,8 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::HiddenCount(_)
+          | Hold::CallIdleOff(_)
+          | Hold::YoutubeEmbedAds
+-         | Hold::YoutubeEmbedUnblock => {},
++         | Hold::YoutubeEmbedUnblock
++         | Hold::AnimateImages => {},
+       }
+       false
+    });
+@@ -537,4 +545,6 @@ fn apply(held: &[Held]) {
+          .iter()
+          .any(|entry| entry.hold == Hold::YoutubeEmbedUnblock),
+    );
++   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
++   crate::animated_images::enable(held.iter().any(|entry| entry.hold == Hold::AnimateImages));
+ }
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 466f331..329a2e4 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -5,6 +5,8 @@
+ #![cfg(any(windows, target_os = "macos", target_os = "linux"))]
+ 
+ mod accessories;
++#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
++mod animated_images;
+ mod app_icon;
+ #[cfg(any(x86_desktop, target_os = "macos"))]
+ mod autoscroll;
+@@ -624,6 +626,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+    feature("completions", || completions::install(&image, &ix));
+    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+    feature("embed_script", || embed_script::install(&image, &ix));
++   #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
++   feature("animated_images", || animated_images::install(&image, &ix));
+    feature("double_click", || double_click::pane::install(&ix));
+    feature("clients", || clients::install(&image, &ix));
+    feature("user_settings", || user_settings::install(&ix));
+@@ -1549,6 +1553,7 @@ impl Platform for Desktop {
+          Tweak::NoF1 => Hold::NoF1,
+          Tweak::YoutubeEmbedAds => Hold::YoutubeEmbedAds,
+          Tweak::YoutubeEmbedUnblock => Hold::YoutubeEmbedUnblock,
++         Tweak::AnimateImages => Hold::AnimateImages,
+       };
+       holds::take(plugin, hold)
+          .map(Holding::Tweak)
+diff --git a/crates/runtime/src/capabilities.rs b/crates/runtime/src/capabilities.rs
+index 8b8d3d6..846c5bc 100644
+--- a/crates/runtime/src/capabilities.rs
++++ b/crates/runtime/src/capabilities.rs
+@@ -152,7 +152,8 @@ impl TryFrom<Tweak> for MobileTweak {
+          | Tweak::Folders(_)
+          | Tweak::VoiceMessageSpectrum
+          | Tweak::VoiceMessageWave
+-         | Tweak::YoutubeEmbedUnblock => Err(UiRefusal::NotOnThisPlatform),
++         | Tweak::YoutubeEmbedUnblock
++         | Tweak::AnimateImages => Err(UiRefusal::NotOnThisPlatform),
+       }
+    }
+ }
+@@ -184,6 +185,7 @@ impl Tweak {
+          | Self::VoiceMessageWave
+          | Self::YoutubeEmbedAds
+          | Self::YoutubeEmbedUnblock
++         | Self::AnimateImages
+             if arch != "x86_64" || !matches!(os, "windows" | "linux") =>
+          {
+             Err(UiRefusal::NotOnThisPlatform)
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index ef3969b..07d34f7 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -265,6 +265,9 @@ pub enum Tweak {
+    /// A `YouTube` embed the video's owner keeps off other sites reopens on
+    /// `youtube-nocookie.com`. x86-64 Windows and Linux only.
+    YoutubeEmbedUnblock,
++   /// Avatars, server icons and banners that can move always do, not only under
++   /// the pointer. x86-64 Windows and Linux only.
++   AnimateImages,
+    /// Away this many minutes without input, Discord goes idle; 0 never.
+    IdleTimeout(u16),
+    /// The bars of a voice message that plays are as tall as each pitch is loud.
+@@ -384,6 +387,7 @@ impl FromStr for Tweak {
+          "unlock-stream-quality" => Self::UnlockStreamQuality,
+          "youtube-embed-ads" => Self::YoutubeEmbedAds,
+          "youtube-embed-unblock" => Self::YoutubeEmbedUnblock,
++         "animate-images" => Self::AnimateImages,
+          "wheel-line-height" => Self::WheelLineHeight,
+          "middle-click-autoscroll" => Self::MiddleClickAutoscroll,
+          "no-animation-message-fade" => Self::NoAnimationMessageFade,
+diff --git a/crates/sdk/src/lib.rs b/crates/sdk/src/lib.rs
+index 2ac566d..ba0a794 100644
+--- a/crates/sdk/src/lib.rs
++++ b/crates/sdk/src/lib.rs
+@@ -188,6 +188,9 @@ names! {
+       YoutubeEmbedAds = "youtube-embed-ads",
+       /// Retry refused embeds on `youtube-nocookie.com` on x86-64 Windows and Linux.
+       YoutubeEmbedUnblock = "youtube-embed-unblock",
++      /// Avatars, server icons and banners that can move always do, not only
++      /// under the pointer. x86-64 Windows and Linux only.
++      AnimateImages = "animate-images",
+       /// Wheel scrolling in the message and DM lists goes as far per line as in Settings,
+       /// following Discord's zoom. Linux only.
+       WheelLineHeight = "wheel-line-height",
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index ccfeeac..2fb53bc 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -4,6 +4,8 @@
+ #[cfg(desktop_locators)]
+ pub mod abi;
+ #[cfg(desktop_locators)]
++pub mod animated_images;
++#[cfg(desktop_locators)]
+ pub mod autocomplete;
+ #[cfg(desktop_locators)]
+ pub mod badge;
+@@ -1072,6 +1074,18 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "animated images",
++      families: DESKTOP,
++      run:      |ix| {
++         on_profiles_target(ix, || {
++            let at = animated_images::animated_images(ix)?;
++            let icon = animated_images::server_icon(ix)?;
++            Ok(format!("{at:x?}, {icon:x?}"))
++         })
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "unloaded user check",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/animated_images.rs b/crates/sigs/src/locate/animated_images.rs
+new file mode 100644
+index 0000000..519c9ec
+--- /dev/null
++++ b/crates/sigs/src/locate/animated_images.rs
+@@ -0,0 +1,162 @@
++//! What draws a picture still or moving, for `animate-images`.
++//!
++//! Avatars, icons and the like move only under the pointer, in two ways. Some
++//! keep a still and a moving address and ask one function which to draw. It
++//! starts a `hover-delay` timer, as tooltips do, but a tooltip also makes its
++//! own `hover-since` state for when the pointer came, where a picture brings
++//! one. In a message the row knows about the pointer, so a picture there is
++//! handed one address and whether it moves, which its render reads.
++//!
++//! The server list asks for a server's icon once still, and once more moving
++//! while the pointer is on it.
++
++use crate::{
++   Found,
++   index::{
++      Index,
++      Op,
++      Step,
++   },
++   one,
++};
++
++const TIMER: &[u8] = b"hover-delay";
++const TOOLTIP_STATE: &[u8] = b"hover-since";
++/// A name only the picture's render gives, for a part of one with a tint.
++const TINT: &[u8] = b"{}.tint_mask";
++/// Names only the function drawing a server in the server list gives both of.
++const SERVER: [&[u8]; 2] = [b"rail-combine", b"rail-guild"];
++
++/// The picture's address, a `SharedString`.
++pub const ADDRESS_AT: usize = 0x68;
++/// How many steps apart its render asks for two of the picture's bools at most.
++const TOGETHER: usize = 4;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct AnimatedImages {
++   /// `fn(state, delay, played by: u8, window, app) -> bool`.
++   pub hover_plays: usize,
++   /// `fn(out, &picture, bool, 5 words)`.
++   pub render:      usize,
++   /// Whether the picture moves, a bool in it.
++   pub moves_at:    usize,
++}
++
++pub fn animated_images(ix: &Index<'_>) -> Found<AnimatedImages> {
++   let (render, moves_at) = render(ix)?;
++   Ok(AnimatedImages {
++      hover_plays: hover_plays(ix)?,
++      render,
++      moves_at,
++   })
++}
++
++/// Where the server list draws a server's icon. It asks for a still address,
++/// and for a moving one too under the pointer, then makes a picture of both or
++/// of the still one alone.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct ServerIcon {
++   /// The call asking for the still address, `fn(out: &mut Option<String>,
++   /// server, size: f32, scale: f32, moving: bool, app)`. A moving address is
++   /// none for an icon that does not move.
++   pub address: usize,
++   /// The call `fn(picture, kind: u8) -> picture` on the still one alone.
++   pub picture: usize,
++   /// `fn(picture, moves: bool) -> picture`.
++   pub moves:   usize,
++}
++
++pub fn server_icon(ix: &Index<'_>) -> Found<ServerIcon> {
++   let [combine, server] = SERVER.map(|text| loaders_of(ix, text));
++   let func = combine.and(&server).one("server in the server list")?;
++   let calls = func.calls_at();
++   let twice = |callee: usize| {
++      let mut at = (0..calls.len()).filter(|&at| calls[at].1 == callee);
++      match (at.next(), at.next(), at.next()) {
++         (Some(first), Some(second), None) => Some((first, second)),
++         _ => None,
++      }
++   };
++   // Nothing it calls twice comes earlier, and only a folder's small icons ask
++   // for an address too.
++   let (still, moving) = calls
++      .iter()
++      .filter(|&&(_, callee)| ix.call_sites(callee).len() <= 3)
++      .find_map(|&(_, callee)| twice(callee))
++      .ok_or("the server list asks for no icon twice")?;
++   let &[(_, new), (_, kind), (_, moves), ref rest @ ..] = &calls[moving + 1..] else {
++      return Err("no picture of a server's icon".to_owned());
++   };
++   let picture = rest
++      .array_windows()
++      .find(|[(_, first), (_, second)]| (*first, *second) == (new, kind))
++      .map(|[_, (site, _)]| *site)
++      .ok_or("no picture of a server's still icon")?;
++   Ok(ServerIcon {
++      address: calls[still].0,
++      picture,
++      moves,
++   })
++}
++
++fn hover_plays(ix: &Index<'_>) -> Found<usize> {
++   let func = loaders_of(ix, TIMER)
++      .filter(|func| {
++         !func
++            .loads()
++            .iter()
++            .any(|&at| ix.image.read(at, TOOLTIP_STATE.len()) == Some(TOOLTIP_STATE))
++      })
++      .one("hovered picture check")?;
++   Ok(func.start)
++}
++
++fn render(ix: &Index<'_>) -> Found<(usize, usize)> {
++   let func = loaders_of(ix, TINT).one("picture render")?;
++   let steps = func.steps();
++   let takes_address = steps.iter().any(
++      |step| matches!(step.op, Op::Offset { offset, .. } if offset == ADDRESS_AT.cast_signed()),
++   );
++   if !takes_address {
++      return Err("the picture's render takes no address".to_owned());
++   }
++   // It asks whether the picture moves and then the bool after that one, the
++   // only two it asks for one after the other.
++   let unset = |step: &Step| {
++      match step.op {
++         Op::CmpMem {
++            base,
++            offset,
++            size: 1,
++            value: 0,
++         } => Some((base, usize::try_from(offset).ok()?)),
++         _ => None,
++      }
++   };
++   let mut asked = steps
++      .iter()
++      .enumerate()
++      .filter_map(|(at, step)| {
++         let (base, first) = unset(step)?;
++         steps[at + 1..]
++            .iter()
++            .take(TOGETHER)
++            .any(|next| unset(next) == Some((base, first + 1)))
++            .then_some(first)
++      })
++      .filter(|&at| at > ADDRESS_AT)
++      .collect::<Vec<_>>();
++   asked.sort_unstable();
++   asked.dedup();
++   let moves_at = one("moving picture bool", &asked)?;
++   Ok((func.start, moves_at))
++}
++
++fn loaders_of<'ix>(ix: &'ix Index<'_>, text: &[u8]) -> crate::index::Funcs<'ix> {
++   let sites = ix
++      .text(text)
++      .into_iter()
++      .flat_map(|at| ix.loads_of(at..at + 1))
++      .map(|(site, _)| site);
++   ix.funcs(sites)
++}
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index e1ceaf2..0604a1a 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -15,6 +15,13 @@ version = "0.4.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "c880a97d28a3681c0267bd29cff89621202715b065127cd445fa0f0fe0aa2880"
+ 
++[[package]]
++name = "always-animate"
++version = "1.0.0"
++dependencies = [
++ "sunbird-sdk",
++]
++
+ [[package]]
+ name = "always-expand-roles"
+ version = "1.0.0"
+diff --git a/plugins/Cargo.toml b/plugins/Cargo.toml
+index 5da9749..3cd326f 100644
+--- a/plugins/Cargo.toml
++++ b/plugins/Cargo.toml
+@@ -1,6 +1,7 @@
+ [workspace]
+ members  = [
+   "active-account-badge",
++  "always-animate",
+   "always-expand-roles",
+   "always-super",
+   "anonymise-file-names",
+diff --git a/plugins/always-animate/Cargo.toml b/plugins/always-animate/Cargo.toml
+new file mode 100644
+index 0000000..4f00cc0
+--- /dev/null
++++ b/plugins/always-animate/Cargo.toml
+@@ -0,0 +1,11 @@
++[package]
++name              = "always-animate"
++version           = "1.0.0"
++edition.workspace = true
++publish.workspace = true
++
++[lib]
++crate-type = [ "cdylib" ]
++
++[dependencies]
++sunbird-sdk = { workspace = true }
+diff --git a/plugins/always-animate/src/lib.rs b/plugins/always-animate/src/lib.rs
+new file mode 100644
+index 0000000..9357a3e
+--- /dev/null
++++ b/plugins/always-animate/src/lib.rs
+@@ -0,0 +1,34 @@
++//! Plays animated avatars, decorations, server icons and banners all the time,
++//! like Vencord's AlwaysAnimate. Discord plays them only under the pointer.
++
++use std::cell::RefCell;
++
++use sunbird::plugin::tweaks::{
++   Held,
++   take,
++};
++use sunbird_sdk::Tweak;
++
++thread_local! {
++   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
++}
++
++struct AlwaysAnimate;
++
++#[sunbird_sdk::plugin(
++   platform: ["windows-x86_64", "linux-x86_64"],
++   grants: [],
++   description: "Plays animated avatars, decorations, server icons and banners all the time, not only while you hover them",
++   version: "1.0.0",
++   author: "Lumince",
++   enabled: false,
++   min_sunbird: "2026.12.30.1209",
++)]
++impl Plugin for AlwaysAnimate {
++   async fn init() -> Result<(), String> {
++      HELD.set(Some(
++         take(Tweak::AnimateImages.name()).map_err(|err| err.name().to_owned())?,
++      ));
++      Ok(())
++   }
++}

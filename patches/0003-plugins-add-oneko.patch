@@ -1,0 +1,902 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Lumince <10453497+Lumince@users.noreply.github.com>
+Date: Sat, 26 Dec 2026 01:04:52 -0500
+Subject: [PATCH] plugins: add oneko
+
+Like Vencord's oneko, a cat runs after the pointer and naps when it rests. It is
+drawn with a new `add-sprite`, which shows one cell of a picture over Discord's
+window without taking clicks, and follows the new `pointer`.
+---
+ README.md                                    |   1 +
+ crates/plugin-harness/src/app.rs             |  16 ++
+ crates/plugin-harness/src/recorder.rs        |  39 +++
+ crates/plugin-harness/tests/plugins/main.rs  |   1 +
+ crates/plugin-harness/tests/plugins/oneko.rs |  27 ++
+ crates/runtime-desktop/src/gpui.rs           |   5 +
+ crates/runtime-desktop/src/lib.rs            |  23 ++
+ crates/runtime-desktop/src/modal.rs          |   3 +
+ crates/runtime-desktop/src/sprites.rs        |  98 ++++++++
+ crates/runtime/src/lib.rs                    |   2 +
+ crates/runtime/src/platform.rs               |  32 +++
+ crates/runtime/src/wasm/bindings.rs          |   1 +
+ crates/runtime/src/wasm/imports.rs           |  51 ++++
+ plugins/Cargo.lock                           |   7 +
+ plugins/Cargo.toml                           |   1 +
+ plugins/oneko/Cargo.toml                     |  11 +
+ plugins/oneko/ONEKO-JS-LICENSE               |  21 ++
+ plugins/oneko/src/lib.rs                     | 247 +++++++++++++++++++
+ wit/ui.wit                                   |  29 +++
+ 19 files changed, 615 insertions(+)
+ create mode 100644 crates/plugin-harness/tests/plugins/oneko.rs
+ create mode 100644 crates/runtime-desktop/src/sprites.rs
+ create mode 100644 plugins/oneko/Cargo.toml
+ create mode 100644 plugins/oneko/ONEKO-JS-LICENSE
+ create mode 100644 plugins/oneko/src/lib.rs
+
+diff --git a/README.md b/README.md
+index ea1b5c1..1c04d44 100644
+--- a/README.md
++++ b/README.md
+@@ -155,6 +155,7 @@ The bundled plugins live in [`plugins/`](plugins/). CI packs the Rust plugins in
+ | [`custom-sounds`](plugins/custom-sounds) | Silences or replaces individual Discord sounds (Desktop) |
+ | [`notification-volume`](plugins/notification-volume) | Plays notification, call and other app sounds quieter (Desktop) |
+ | [`one-ping-per-dm`](plugins/one-ping-per-dm) | Pings only for the first unread message of a DM, until you read it (Windows x86-64, off by default) |
++| [`oneko`](plugins/oneko) | A cat that chases your pointer around Discord and naps when you stop (Windows and Linux, off by default). The cat is [oneko.js](https://github.com/adryd325/oneko.js) by adryd |
+ | [`scroll-speed-fix`](plugins/scroll-speed-fix) | Fixes slow mouse wheel scrolling in messages and DMs when Discord is zoomed in (Linux desktop) |
+ | [`taptap`](plugins/taptap) | Double-tap a message to reply, or your own to edit |
+ 
+diff --git a/crates/plugin-harness/src/app.rs b/crates/plugin-harness/src/app.rs
+index 057514e..c260921 100644
+--- a/crates/plugin-harness/src/app.rs
++++ b/crates/plugin-harness/src/app.rs
+@@ -2303,6 +2303,22 @@ impl App {
+       RECORDER.recorders()
+    }
+ 
++   /// Moves the pointer to `at` in a window of 1000 by 800 pixels.
++   pub fn point_at(&self, at: (f32, f32)) {
++      RECORDER.point_at(phoenix_runtime::PointerPlace {
++         x:      at.0,
++         y:      at.1,
++         window: Some((1000.0, 800.0)),
++      });
++   }
++
++   /// Where the plugin's sprite is, and the column and row of the cell it
++   /// shows.
++   #[must_use]
++   pub fn sprite(&self) -> Option<((f32, f32), (u32, u32))> {
++      RECORDER.sprite()
++   }
++
+    /// The links the plugin opened in the browser.
+    #[must_use]
+    pub fn opened(&self) -> Vec<String> {
+diff --git a/crates/plugin-harness/src/recorder.rs b/crates/plugin-harness/src/recorder.rs
+index 09b9053..5fffad5 100644
+--- a/crates/plugin-harness/src/recorder.rs
++++ b/crates/plugin-harness/src/recorder.rs
+@@ -53,11 +53,13 @@ use phoenix_runtime::{
+    Picker,
+    Platform,
+    SecretError,
++   PointerPlace,
+    Share,
+    ShareSources,
+    ShortcutSpec,
+    ShortcutWait,
+    SoundSource,
++   SpriteSheet,
+    ThemeInfo,
+    Tweak,
+    UiRefusal,
+@@ -104,6 +106,9 @@ use crate::{
+ /// The signed-in user every run sees.
+ pub const ACCOUNT: u64 = 1;
+ 
++/// A sprite's corner, and the column and row it shows.
++pub type Sprite = ((f32, f32), (u32, u32));
++
+ type Delivery = Box<dyn FnOnce() + Send>;
+ 
+ /// Where a menu row was put: on `side` of Discord's own `row`.
+@@ -146,6 +151,10 @@ struct State {
+    drafts:   BTreeMap<u64, String>,
+    /// The banners the plugins showed, as title and body.
+    banners:  Vec<(String, String)>,
++   /// Where the user left the pointer.
++   pointer:  Option<PointerPlace>,
++   /// Where the last sprite placed is, and the cell it shows.
++   sprite:   Option<Sprite>,
+    /// The themes and fonts the plugins have on.
+    looks:    Vec<(u64, Look)>,
+    sounds:   Vec<(u64, String, SoundSource)>,
+@@ -345,6 +354,8 @@ impl Recorder {
+             composed: Vec::new(),
+             drafts:   BTreeMap::new(),
+             banners:  Vec::new(),
++            pointer:  None,
++            sprite:   None,
+             looks:    Vec::new(),
+             sounds:   Vec::new(),
+             imported: Vec::new(),
+@@ -582,6 +593,14 @@ impl Recorder {
+       self.with(|state| state.banners.clone())
+    }
+ 
++   pub fn point_at(&self, pointer: PointerPlace) {
++      self.with(|state| state.pointer = Some(pointer));
++   }
++
++   pub fn sprite(&self) -> Option<Sprite> {
++      self.with(|state| state.sprite)
++   }
++
+    pub fn recorders(&self) -> Vec<u64> {
+       self.with(|state| state.voice.clone())
+    }
+@@ -1103,6 +1122,26 @@ impl Platform for Recorder {
+       self.free(&format!("shortcut {id}"));
+    }
+ 
++   fn pointer(&self) -> Option<PointerPlace> {
++      self.with(|state| state.pointer)
++   }
++
++   fn add_sprite(&self, id: u64, sheet: &SpriteSheet) -> Result<(), UiRefusal> {
++      self.asked(format!("add_sprite {}", sheet.url), Host::desktop_ui)?;
++      self.keep(format!("sprite {id}"));
++      Ok(())
++   }
++
++   fn place_sprite(&self, id: u64, at: (f32, f32), cell: (u32, u32)) {
++      record(format!("place_sprite {id}"));
++      self.with(|state| state.sprite = Some((at, cell)));
++   }
++
++   fn remove_sprite(&self, id: u64) {
++      self.free(&format!("sprite {id}"));
++      self.with(|state| state.sprite = None);
++   }
++
+    fn voice_status(&self) -> Result<(), UiRefusal> {
+       self.asked("voice_status".to_owned(), Host::desktop_ui)
+    }
+diff --git a/crates/plugin-harness/tests/plugins/main.rs b/crates/plugin-harness/tests/plugins/main.rs
+index ac2f031..9889a94 100644
+--- a/crates/plugin-harness/tests/plugins/main.rs
++++ b/crates/plugin-harness/tests/plugins/main.rs
+@@ -75,6 +75,7 @@ mod no_telemetry;
+ mod no_unblock_to_jump;
+ mod notification_volume;
+ mod one_ping_per_dm;
++mod oneko;
+ mod pin_dms;
+ mod preview_message;
+ mod questify;
+diff --git a/crates/plugin-harness/tests/plugins/oneko.rs b/crates/plugin-harness/tests/plugins/oneko.rs
+new file mode 100644
+index 0000000..20d823d
+--- /dev/null
++++ b/crates/plugin-harness/tests/plugins/oneko.rs
+@@ -0,0 +1,27 @@
++use std::time::Duration;
++
++use plugin_harness::scenario;
++
++const SIT: (u32, u32) = (3, 3);
++
++scenario!(runs_to_the_pointer_and_sits_down_by_it, |app| {
++   app.point_at((400.0, 16.0));
++   app.elapse(Duration::from_secs(1));
++   let ((x, _), cell) = app.sprite().expect("a cat");
++   assert!((20.0..300.0).contains(&x), "{x}");
++   assert!([(3, 0), (3, 1)].contains(&cell), "{cell:?} does not run right");
++
++   app.wait_until("the cat sits down", |app| {
++      app.sprite().is_some_and(|(_, cell)| cell == SIT)
++   });
++   let ((x, _), _) = app.sprite().expect("a cat");
++   assert!((336.0..400.0).contains(&(x + 16.0)), "{x}");
++});
++
++scenario!(leaves_with_the_plugin, |app| {
++   app.point_at((400.0, 16.0));
++   app.elapse(Duration::from_secs(1));
++   assert!(app.sprite().is_some());
++   app.turn(false);
++   assert_eq!(app.sprite(), None);
++});
+diff --git a/crates/runtime-desktop/src/gpui.rs b/crates/runtime-desktop/src/gpui.rs
+index 99a394d..152af2e 100644
+--- a/crates/runtime-desktop/src/gpui.rs
++++ b/crates/runtime-desktop/src/gpui.rs
+@@ -2930,6 +2930,11 @@ fn image_sized(source: &str, width: u64, height: u64, radius: u64) -> Option<Raw
+    }
+ }
+ 
++/// Whether images can be drawn.
++pub fn images_ready() -> bool {
++   IMG.get().is_some() && SYMBOLS.get().is_some()
++}
++
+ /// Whether icons can be drawn.
+ pub fn svg_ready() -> bool {
+    SVG.get().is_some() && SYMBOLS.get().is_some()
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index ae31814..ebb00d4 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -140,6 +140,7 @@ mod sidebar;
+ mod slider;
+ mod sound_volume;
+ mod spotify;
++mod sprites;
+ mod staff;
+ #[cfg(windows)]
+ mod start_minimized;
+@@ -1351,6 +1352,28 @@ impl Platform for Desktop {
+       shortcuts::global::end(id);
+    }
+ 
++   fn pointer(&self) -> Option<phoenix_runtime::PointerPlace> {
++      let window = floating_panels::plugin_window_size();
++      let (x, y) = phoenix_ui_desktop::pointer_in_window()?;
++      Some(phoenix_runtime::PointerPlace { x, y, window })
++   }
++
++   fn add_sprite(&self, id: u64, sheet: &phoenix_runtime::SpriteSheet) -> Result<(), UiRefusal> {
++      if !floating_panels::supported() || !gpui::images_ready() {
++         return Err(UiRefusal::NotFoundInThisBuild);
++      }
++      sprites::add(id, sheet.clone());
++      Ok(())
++   }
++
++   fn place_sprite(&self, id: u64, at: (f32, f32), cell: (u32, u32)) {
++      sprites::place(id, at, cell);
++   }
++
++   fn remove_sprite(&self, id: u64) {
++      sprites::remove(id);
++   }
++
+    fn user_panels(&self) -> Result<(), UiRefusal> {
+       if user_panel::hooked() {
+          Ok(())
+diff --git a/crates/runtime-desktop/src/modal.rs b/crates/runtime-desktop/src/modal.rs
+index 2513569..4058663 100644
+--- a/crates/runtime-desktop/src/modal.rs
++++ b/crates/runtime-desktop/src/modal.rs
+@@ -4023,6 +4023,9 @@ unsafe extern "C" fn overlay_render_detour(
+             if let Some(panels) = unsafe { crate::floating_panels::build(window, app) } {
+                push_overlay(sret, panels);
+             }
++            for sprite in crate::sprites::build() {
++               push_overlay(sret, sprite);
++            }
+          });
+       }
+       // Banners go here even while Settings is open and draws its own copy over
+diff --git a/crates/runtime-desktop/src/sprites.rs b/crates/runtime-desktop/src/sprites.rs
+new file mode 100644
+index 0000000..a2250d0
+--- /dev/null
++++ b/crates/runtime-desktop/src/sprites.rs
+@@ -0,0 +1,98 @@
++//! Small pictures over Discord's window, for a plugin's `add-sprite`.
++//!
++//! Each is a box of one cell's size with the whole sheet laid out in it, moved
++//! so that the cell shows and the box clips the rest. No box gets a listener,
++//! so clicks go to what is under it.
++
++use std::sync::{
++   Mutex,
++   MutexGuard,
++   PoisonError,
++};
++
++use phoenix_runtime::SpriteSheet;
++
++use crate::gpui::{
++   self,
++   RawDiv,
++   gpui_px,
++};
++
++const POSITION_ABSOLUTE: u8 = 1;
++const OVERFLOW_HIDDEN: u8 = 2;
++
++type Placed = ((f32, f32), (u32, u32));
++
++struct Sprite {
++   id:    u64,
++   sheet: SpriteSheet,
++   shown: Option<Placed>,
++}
++
++static SPRITES: Mutex<Vec<Sprite>> = Mutex::new(Vec::new());
++
++fn sprites() -> MutexGuard<'static, Vec<Sprite>> {
++   SPRITES.lock().unwrap_or_else(PoisonError::into_inner)
++}
++
++pub fn add(id: u64, sheet: SpriteSheet) {
++   sprites().push(Sprite {
++      id,
++      sheet,
++      shown: None,
++   });
++}
++
++pub fn place(id: u64, at: (f32, f32), cell: (u32, u32)) {
++   if !at.0.is_finite() || !at.1.is_finite() {
++      return;
++   }
++   let mut sprites = sprites();
++   let Some(sprite) = sprites.iter_mut().find(|sprite| sprite.id == id) else {
++      return;
++   };
++   let shown = Some((at, cell));
++   if sprite.shown == shown {
++      return;
++   }
++   sprite.shown = shown;
++   drop(sprites);
++   crate::modal::refresh_overlays();
++}
++
++pub fn remove(id: u64) {
++   sprites().retain(|sprite| sprite.id != id);
++   crate::modal::refresh_overlays();
++}
++
++/// Every sprite placed, in a render [`gpui::with_app`] scoped.
++pub fn build() -> Vec<RawDiv> {
++   sprites()
++      .iter()
++      .filter_map(|sprite| draw(&sprite.sheet, sprite.shown?))
++      .collect()
++}
++
++#[expect(clippy::cast_precision_loss, reason = "a sheet has few cells")]
++fn draw(sheet: &SpriteSheet, ((x, y), (column, row)): Placed) -> Option<RawDiv> {
++   let (width, height) = sheet.cell;
++   let mut picture = gpui::raw_div()?;
++   gpui::style_div(&mut picture, |s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.length(s.at.inset[0], gpui_px(-(row as f32) * height));
++      s.length(s.at.inset[3], gpui_px(-(column as f32) * width));
++   });
++   let mut image = gpui::image_any(&sheet.url, sheet.size.0, sheet.size.1, 0.0)?;
++   gpui::push_any(&mut picture, &mut image);
++   let mut cell = gpui::raw_div()?;
++   gpui::style_div(&mut cell, |s| {
++      s.set(s.at.position, POSITION_ABSOLUTE);
++      s.length(s.at.inset[0], gpui_px(y));
++      s.length(s.at.inset[3], gpui_px(x));
++      s.length(s.at.size[0], gpui_px(width));
++      s.length(s.at.size[1], gpui_px(height));
++      s.set(s.at.overflow_x, OVERFLOW_HIDDEN);
++      s.set(s.at.overflow_y, OVERFLOW_HIDDEN);
++   });
++   Some(gpui::push_div(cell, picture))
++}
+diff --git a/crates/runtime/src/lib.rs b/crates/runtime/src/lib.rs
+index 314e376..8f2288b 100644
+--- a/crates/runtime/src/lib.rs
++++ b/crates/runtime/src/lib.rs
+@@ -135,6 +135,7 @@ pub use platform::{
+    PanelSpec,
+    PickedGif,
+    PanelWidth,
++   PointerPlace,
+    Picker,
+    Piece,
+    Platform,
+@@ -153,6 +154,7 @@ pub use platform::{
+    SoundSource,
+    SliderMark,
+    Space,
++   SpriteSheet,
+    TapModifiers,
+    TextStyle,
+    ThemeInfo,
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 984e64d..21e7b8e 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -1244,6 +1244,22 @@ pub struct TapModifiers {
+    pub shift: bool,
+ }
+ 
++/// Where the pointer is in Discord's main window, and the window's size.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct PointerPlace {
++   pub x:      f32,
++   pub y:      f32,
++   pub window: Option<(f32, f32)>,
++}
++
++/// A picture of equal cells, which a sprite shows one of.
++#[derive(Clone, Debug, PartialEq)]
++pub struct SpriteSheet {
++   pub url:  String,
++   pub size: (f32, f32),
++   pub cell: (f32, f32),
++}
++
+ /// The lens over the media viewer's picture while it is pressed, as each
+ /// press starts it.
+ #[derive(Clone, Copy, Debug, PartialEq)]
+@@ -1663,6 +1679,22 @@ pub trait Platform: Sync {
+    /// Ends only the recording with the ID returned by `record_shortcut`.
+    fn cancel_shortcut_recording(&self, _id: u64) {}
+ 
++   fn pointer(&self) -> Option<PointerPlace> {
++      None
++   }
++
++   /// Keeps a sprite of `sheet` under `id`, which shows from its first
++   /// [`place_sprite`](Self::place_sprite) on.
++   fn add_sprite(&self, _id: u64, _sheet: &SpriteSheet) -> Result<(), UiRefusal> {
++      Err(UiRefusal::NotOnThisPlatform)
++   }
++
++   /// Shows the column and row `cell` of sprite `id` with its top-left corner
++   /// at `at`.
++   fn place_sprite(&self, _id: u64, _at: (f32, f32), _cell: (u32, u32)) {}
++
++   fn remove_sprite(&self, _id: u64) {}
++
+    /// Whether this platform can draw wasm user panels now.
+    fn user_panels(&self) -> Result<(), UiRefusal> {
+       Err(UiRefusal::NotOnThisPlatform)
+diff --git a/crates/runtime/src/wasm/bindings.rs b/crates/runtime/src/wasm/bindings.rs
+index 236bc26..f991350 100644
+--- a/crates/runtime/src/wasm/bindings.rs
++++ b/crates/runtime/src/wasm/bindings.rs
+@@ -47,6 +47,7 @@ wasmtime::component::bindgen!({
+       "sunbird:plugin/ui.mounted": crate::wasm::imports::Mounted,
+       "sunbird:plugin/ui.node": crate::wasm::imports::Node,
+       "sunbird:plugin/ui.profile-tab": crate::wasm::tabs::ProfileTab,
++      "sunbird:plugin/ui.sprite": crate::wasm::imports::Sprite,
+       "sunbird:plugin/ui.voice-status": crate::wasm::imports::VoiceStatus,
+       "sunbird:plugin/ui.user-panel": crate::wasm::imports::UserPanel,
+       "sunbird:plugin/ui.dm-list": crate::wasm::imports::DmList,
+diff --git a/crates/runtime/src/wasm/imports.rs b/crates/runtime/src/wasm/imports.rs
+index 6626507..bf62a5e 100644
+--- a/crates/runtime/src/wasm/imports.rs
++++ b/crates/runtime/src/wasm/imports.rs
+@@ -3085,6 +3085,32 @@ impl ui::HostVoiceStatus for Guest {
+    }
+ }
+ 
++/// A picture over Discord's window, by the platform's id for it.
++pub struct Sprite(u64);
++
++impl Drop for Sprite {
++   fn drop(&mut self) {
++      if let Some(platform) = crate::platform() {
++         platform.remove_sprite(self.0);
++      }
++   }
++}
++
++impl ui::HostSprite for Guest {
++   fn place(&mut self, held: Resource<Sprite>, x: f32, y: f32, column: u32, row: u32) {
++      if let Ok(Sprite(id)) = self.table.get(&held)
++         && let Some(platform) = crate::platform()
++      {
++         platform.place_sprite(*id, (x, y), (column, row));
++      }
++   }
++
++   fn drop(&mut self, held: Resource<Sprite>) -> wasmtime::Result<()> {
++      self.table.delete(held)?;
++      Ok(())
++   }
++}
++
+ /// A wasm user panel, and the platform ids its buttons hold until it is drawn
+ /// anew.
+ pub struct UserPanel {
+@@ -3813,6 +3839,31 @@ impl ui::Host for Guest {
+          .map_err(|_| ui::UiError::NotOnThisPlatform)
+    }
+ 
++   fn pointer(&mut self) -> Option<ui::PointerPlace> {
++      let pointer = crate::platform()?.pointer()?;
++      Some(ui::PointerPlace {
++         x:      pointer.x,
++         y:      pointer.y,
++         window: pointer.window,
++      })
++   }
++
++   fn add_sprite(&mut self, sheet: ui::SpriteSheet) -> Result<Resource<Sprite>, ui::UiError> {
++      if !sheet.url.starts_with("https://") || !self.plugin.permissions.image(&sheet.url) {
++         return Err(ui::UiError::Refused);
++      }
++      let id = next_id();
++      crate::platform()
++         .ok_or(ui::UiError::NotOnThisPlatform)?
++         .add_sprite(id, &crate::SpriteSheet {
++            url:  sheet.url,
++            size: (sheet.width, sheet.height),
++            cell: (sheet.cell_width, sheet.cell_height),
++         })
++         .map_err(refusal)?;
++      self.table.push(Sprite(id)).map_err(|_| ui::UiError::Failed)
++   }
++
+    fn add_voice_status(&mut self) -> Result<Resource<VoiceStatus>, ui::UiError> {
+       crate::platform()
+          .ok_or(ui::UiError::NotOnThisPlatform)?
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index cb0ba15..1cc5269 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -598,6 +598,13 @@ dependencies = [
+  "sunbird-sdk",
+ ]
+ 
++[[package]]
++name = "oneko"
++version = "1.0.0"
++dependencies = [
++ "sunbird-sdk",
++]
++
+ [[package]]
+ name = "pin-dms"
+ version = "0.1.1"
+diff --git a/plugins/Cargo.toml b/plugins/Cargo.toml
+index da7435b..4d4b055 100644
+--- a/plugins/Cargo.toml
++++ b/plugins/Cargo.toml
+@@ -69,6 +69,7 @@ members  = [
+   "no-reply-mention",
+   "notification-volume",
+   "one-ping-per-dm",
++  "oneko",
+   "pin-dms",
+   "preview-message",
+   "questify",
+diff --git a/plugins/oneko/Cargo.toml b/plugins/oneko/Cargo.toml
+new file mode 100644
+index 0000000..1df1b85
+--- /dev/null
++++ b/plugins/oneko/Cargo.toml
+@@ -0,0 +1,11 @@
++[package]
++name              = "oneko"
++version           = "1.0.0"
++edition.workspace = true
++publish.workspace = true
++
++[lib]
++crate-type = [ "cdylib" ]
++
++[dependencies]
++sunbird-sdk = { workspace = true }
+diff --git a/plugins/oneko/ONEKO-JS-LICENSE b/plugins/oneko/ONEKO-JS-LICENSE
+new file mode 100644
+index 0000000..458cbd0
+--- /dev/null
++++ b/plugins/oneko/ONEKO-JS-LICENSE
+@@ -0,0 +1,21 @@
++MIT License
++
++Copyright © 2022 adryd
++
++Permission is hereby granted, free of charge, to any person obtaining a copy
++of this software and associated documentation files (the "Software"), to deal
++in the Software without restriction, including without limitation the rights
++to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
++copies of the Software, and to permit persons to whom the Software is
++furnished to do so, subject to the following conditions:
++
++The above copyright notice and this permission notice shall be included in all
++copies or substantial portions of the Software.
++
++THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
++IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
++FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
++AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
++LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
++OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++SOFTWARE.
+diff --git a/plugins/oneko/src/lib.rs b/plugins/oneko/src/lib.rs
+new file mode 100644
+index 0000000..ba59b80
+--- /dev/null
++++ b/plugins/oneko/src/lib.rs
+@@ -0,0 +1,247 @@
++//! A cat that follows the pointer, a port of the Vencord plugin.
++//!
++//! How it moves, and its pictures, are oneko.js's
++//! (<https://github.com/adryd325/oneko.js>), Copyright © 2022 adryd, under the
++//! MIT license in `ONEKO-JS-LICENSE`.
++
++use std::cell::{
++   Cell,
++   RefCell,
++};
++
++use sunbird::plugin::{
++   host::{
++      defer,
++      now,
++      sleep,
++   },
++   log::{
++      Level,
++      write,
++   },
++   ui::{
++      PointerPlace,
++      Sprite,
++      SpriteSheet,
++      add_sprite,
++      pointer,
++   },
++};
++
++const PICTURES: &str = "https://raw.githubusercontent.com/adryd325/oneko.js/14bab15a755d0e35cd4ae19c931d96d306f99f42/oneko.gif";
++/// The side of a cell, and how the pictures' rows and columns fit the file.
++const SIDE: f32 = 32.0;
++const HALF: f32 = SIDE / 2.0;
++const SHEET: (f32, f32) = (8.0 * SIDE, 4.0 * SIDE);
++const LIVE: u32 = 1;
++const STEP_MS: u32 = 100;
++/// How far from the pointer it stops.
++const NEAR: f32 = 48.0;
++/// One in this many steps of sitting still starts something to do.
++const RESTLESS: u32 = 200;
++
++/// A picture's column and row.
++type Picture = (u32, u32);
++
++#[derive(sunbird_sdk::Settings)]
++struct Options {
++   #[setting(
++      key = "speed",
++      title = "Speed",
++      description = "How far it runs in a step, ten of which make a second, in pixels",
++      default = 10.0,
++      min = 4.0,
++      max = 40.0,
++      step = 1.0
++   )]
++   speed: f64,
++}
++
++/// What it does while the pointer rests.
++#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++enum Pastime {
++   Sleep,
++   Scratch(&'static [Picture]),
++}
++
++const IDLE: Picture = (3, 3);
++const ALERT: Picture = (7, 3);
++const TIRED: Picture = (3, 2);
++const SLEEPING: [Picture; 2] = [(2, 0), (2, 1)];
++const SCRATCH_SELF: &[Picture] = &[(5, 0), (6, 0), (7, 0)];
++const SCRATCH_TOP: &[Picture] = &[(0, 0), (0, 1)];
++const SCRATCH_BOTTOM: &[Picture] = &[(7, 1), (6, 2)];
++const SCRATCH_RIGHT: &[Picture] = &[(2, 2), (2, 3)];
++const SCRATCH_LEFT: &[Picture] = &[(4, 0), (4, 1)];
++
++/// The two pictures of running by what of `x` and `y` it covers: -1 is left
++/// and up.
++const fn running(x: i8, y: i8) -> [Picture; 2] {
++   match (x, y) {
++      (0, -1) => [(1, 2), (1, 3)],
++      (1, -1) => [(0, 2), (0, 3)],
++      (1, 0) => [(3, 0), (3, 1)],
++      (1, 1) => [(5, 1), (5, 2)],
++      (0, 1) => [(6, 3), (7, 2)],
++      (-1, 1) => [(5, 3), (6, 1)],
++      (-1, 0) => [(4, 2), (4, 3)],
++      (-1, -1) => [(1, 0), (1, 1)],
++      _ => [IDLE; 2],
++   }
++}
++
++struct Cat {
++   /// Its middle.
++   x:       f32,
++   y:       f32,
++   steps:   usize,
++   /// Steps it has sat still, which it takes as many of, up to seven, to run
++   /// again.
++   still:   u32,
++   pastime: Option<(Pastime, usize)>,
++   random:  u64,
++}
++
++impl Cat {
++   fn new(seed: u64) -> Self {
++      Self {
++         x:       SIDE,
++         y:       SIDE,
++         steps:   0,
++         still:   0,
++         pastime: None,
++         random:  seed | 1,
++      }
++   }
++
++   /// A number under `end`, by xorshift.
++   fn roll(&mut self, end: u32) -> u32 {
++      self.random ^= self.random << 13;
++      self.random ^= self.random >> 7;
++      self.random ^= self.random << 17;
++      ((self.random >> 32) % u64::from(end)) as u32
++   }
++
++   /// Takes a step toward `pointer` at `speed`, and tells which picture shows.
++   fn step(&mut self, pointer: &PointerPlace, speed: f32) -> Picture {
++      self.steps += 1;
++      let (dx, dy) = (pointer.x - self.x, pointer.y - self.y);
++      let away = dx.hypot(dy);
++      if away < NEAR.max(speed) {
++         return self.rest(pointer.window);
++      }
++      self.pastime = None;
++      if self.still > 1 {
++         self.still = self.still.min(7) - 1;
++         return ALERT;
++      }
++
++      let side = |part: f32| i8::from(part > 0.5) - i8::from(part < -0.5);
++      let picture = running(side(dx / away), side(dy / away))[self.steps % 2];
++      self.x += dx / away * speed;
++      self.y += dy / away * speed;
++      if let Some((width, height)) = pointer.window {
++         self.x = self.x.min(width - HALF);
++         self.y = self.y.min(height - HALF);
++      }
++      self.x = self.x.max(HALF);
++      self.y = self.y.max(HALF);
++      picture
++   }
++
++   fn rest(&mut self, window: Option<(f32, f32)>) -> Picture {
++      self.still = self.still.saturating_add(1);
++      if self.pastime.is_none() && self.still > 10 && self.roll(RESTLESS) == 0 {
++         let mut pastimes = vec![Pastime::Sleep, Pastime::Scratch(SCRATCH_SELF)];
++         let (width, height) = window.unwrap_or((f32::MAX, f32::MAX));
++         for (beside, scratch) in [
++            (self.x < SIDE, SCRATCH_LEFT),
++            (self.y < SIDE, SCRATCH_TOP),
++            (self.x > width - SIDE, SCRATCH_RIGHT),
++            (self.y > height - SIDE, SCRATCH_BOTTOM),
++         ] {
++            if beside {
++               pastimes.push(Pastime::Scratch(scratch));
++            }
++         }
++         let picked = self.roll(pastimes.len() as u32) as usize;
++         self.pastime = Some((pastimes[picked], 0));
++      }
++
++      let Some((pastime, at)) = self.pastime else {
++         return IDLE;
++      };
++      let (picture, last) = match pastime {
++         Pastime::Sleep if at < 8 => (TIRED, 192),
++         Pastime::Sleep => (SLEEPING[at / 4 % 2], 192),
++         Pastime::Scratch(pictures) => (pictures[at % pictures.len()], 9),
++      };
++      self.pastime = (at < last).then_some((pastime, at + 1));
++      picture
++   }
++}
++
++thread_local! {
++   static SPEED: Cell<f32> = const { Cell::new(10.0) };
++   static SPRITE: RefCell<Option<Sprite>> = const { RefCell::new(None) };
++}
++
++async fn live() {
++   let mut cat = Cat::new(now());
++   loop {
++      sleep(STEP_MS).await;
++      let Some(pointer) = pointer() else {
++         continue;
++      };
++      let (column, row) = cat.step(&pointer, SPEED.get());
++      SPRITE.with_borrow(|sprite| {
++         if let Some(sprite) = sprite {
++            sprite.place((cat.x - HALF).round(), (cat.y - HALF).round(), column, row);
++         }
++      });
++   }
++}
++
++struct Oneko;
++
++#[sunbird_sdk::plugin(
++   platform: ["windows-x86_64", "linux-x86_64"],
++   settings: Options,
++   grants: [http],
++   description: "A cat that chases your pointer around Discord",
++   version: "1.0.0",
++   min_sunbird: "2026.12.26.0600",
++   author: "Lumince",
++   enabled: false,
++)]
++impl Plugin for Oneko {
++   async fn init() -> Result<(), String> {
++      SPEED.set(Options::load().speed as f32);
++      let sprite = add_sprite(&SpriteSheet {
++         url:         PICTURES.to_owned(),
++         width:       SHEET.0,
++         height:      SHEET.1,
++         cell_width:  SIDE,
++         cell_height: SIDE,
++      });
++      match sprite {
++         Ok(sprite) => SPRITE.set(Some(sprite)),
++         Err(err) => {
++            write(Level::Warn, &format!("no cat: {}", err.name()));
++            return Err(err.name().to_owned());
++         },
++      }
++      defer(LIVE, 0);
++      Ok(())
++   }
++
++   async fn deferred(tag: u32, _id: u64) {
++      if tag == LIVE {
++         live().await;
++      }
++   }
++
++   async fn setting_changed(_key: OptionsKey, options: Options) {
++      SPEED.set(options.speed as f32);
++   }
++}
+diff --git a/wit/ui.wit b/wit/ui.wit
+index 2410352..4ed7423 100644
+--- a/wit/ui.wit
++++ b/wit/ui.wit
+@@ -493,6 +493,35 @@ interface ui {
+       update: func(text: option<string>);
+    }
+ 
++   /// Where the pointer is in Discord's main window, and the window's size once it is known, in
++   /// the pixels `sprite.place` takes. On Windows and Linux the pointer may be past the edges.
++   record pointer-place {
++      x: f32,
++      y: f32,
++      window: option<tuple<f32, f32>>,
++   }
++   /// `none` on phones, and on Linux until it moves over Discord.
++   pointer: func() -> option<pointer-place>;
++
++   /// A picture of equal cells in rows, which a sprite shows one of. Sizes are in pixels.
++   record sprite-sheet {
++      /// An `https` picture from a host the plugin may load images from.
++      url: string,
++      width: f32,
++      height: f32,
++      cell-width: f32,
++      cell-height: f32,
++   }
++   /// A small picture over everything in Discord's main window, which clicks go through. Dropping
++   /// it takes it down.
++   resource sprite {
++      /// Shows the cell at `column` and `row` with its top-left corner at `x` and `y`. Each change
++      /// draws the window again, so ten a second is plenty.
++      place: func(x: f32, y: f32, column: u32, row: u32);
++   }
++   /// Nothing shows until the first `place`. Desktop only.
++   add-sprite: func(sheet: sprite-sheet) -> result<sprite, ui-error>;
++
+    /// A panel above the account row at the foot of the channel list. Dropping it takes it down.
+    resource user-panel {
+       /// Draws it anew, or hides it until the next `update` with `none`.

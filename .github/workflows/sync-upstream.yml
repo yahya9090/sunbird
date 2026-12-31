@@ -1,0 +1,55 @@
+name: Sync upstream + apply patches
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout patched branch (with patches/)
+        uses: actions/checkout@v4
+        with:
+          ref: patched
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Save patch stack
+        run: |
+          mkdir -p /tmp/sunbird-patches /tmp/sunbird-fork-plugins
+          cp patches/*.patch /tmp/sunbird-patches/
+          cp -r fork-plugins/* /tmp/sunbird-fork-plugins/ 2>/dev/null || true
+
+      - name: Sync main branch from upstream
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/sunbird-tools/sunbird.git || true
+          git fetch upstream main
+          git push origin upstream/main:refs/heads/main --force-with-lease || true
+
+      - name: Re-apply patches onto upstream/main
+        run: |
+          git checkout -B patched upstream/main
+          mkdir -p patches fork-plugins
+          cp /tmp/sunbird-patches/*.patch patches/
+          cp -r /tmp/sunbird-fork-plugins/* fork-plugins/ 2>/dev/null || true
+          for p in patches/*.patch; do
+            echo "::group::Apply $p"
+            git am --3way "$p"
+            echo "::endgroup::"
+          done
+          git add -f patches/ fork-plugins/
+          git commit --allow-empty -m "chore: keep patch stack and fork-plugins on patched branch" || true
+
+      - name: Push updated patched branch
+        run: git push --force-with-lease origin patched
