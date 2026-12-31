@@ -30,7 +30,7 @@ jobs:
           mkdir -p dist
           cp target/release/libphoenix.so dist/libphoenix-linux-x86_64.so
           python3 - <<'PY'
-          import json, zlib, urllib.request, os, re
+          import json, re, zlib
 
           so_path = "dist/libphoenix-linux-x86_64.so"
           data = open(so_path, "rb").read()
@@ -42,15 +42,9 @@ jobs:
               raise SystemExit("libphoenix.so holds no phoenix-version marker")
           version = m.group(1).decode()
 
-          # Start from upstream version.json so bundled/wasm plugin lists & CRCs stay current.
-          try:
-              upstream = json.loads(urllib.request.urlopen("https://assets.sunbird.tools/version.json", timeout=20).read().decode())
-          except Exception:
-              upstream = {}
-
-          upstream["loader"] = version
-          upstream.setdefault("loader_crcs", {})["libphoenix-linux-x86_64.so"] = crc
-          open("dist/version.json", "w").write(json.dumps(upstream, indent=2))
+          # The loader takes everything else from upstream's version.json itself.
+          manifest = {"loader": version, "loader_crcs": {"libphoenix-linux-x86_64.so": crc}}
+          open("dist/version.json", "w").write(json.dumps(manifest, indent=2))
           print(f"version={version} crc32={crc}")
           PY
 
