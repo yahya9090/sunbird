@@ -63,7 +63,8 @@ The debug shell records the IDs of the containers Discord lays out, and DevTools
 | `#x:not(:first-child)` | yes | one part inside |
 | `#x:hover` | yes | at the very end, on a container with an ID |
 | `#x svg`, `#x > node` | yes | an icon, a layout box that is no container |
-| `#x::text`, `#x::icon`, `#x::image`, `#x::box`, `#x::after`, `#x::before` | yes | what `#x` paints, and elements added first and last among its children |
+| `#x::text`, `#x::icon`, `#x::image`, `#x::box`, `#x::thumb`, `#x::after`, `#x::before` | yes | what `#x` paints, and elements added first and last among its children |
+| `Slider ::thumb` | yes | the round handle of a slider: a filled circle as wide as a handle is, painted anywhere inside. It takes what `::box` does, a border of its own, and `width` and `height`, which change around its middle |
 | `*`, `body`, `#app-mount` | no | the token reader's, like `:root`: they hold variables and rules, and a property in them does nothing |
 | `Avatar` | no | a type name is never what a rule styles |
 | `dm-list` | no | an ID is written `#dm-list` |
@@ -130,6 +131,10 @@ Lengths are pixels at 100% zoom: `px` are written as rems, a 16th of one, which 
 | `@media (min-width: 800px) { #x { gap: 4px; } }`, `@media (prefers-color-scheme: dark) and (min-width: 800px) { }` | no | `@media` is read for `prefers-color-scheme` only |
 | `@layer base { }` | no | |
 
+## The track of a slider
+
+`--slider-track-size: 14px` in `:root` makes every slider's track that thick at 100% zoom, a whole number of pixels from 2 to 14. Discord's is 4px, and 6px under the pointer; with the variable it is the same in both. The size is a constant in the code that builds a slider, and the code reads another one while the theme is on. On x86-64 Linux only.
+
 ## Where rules are applied
 
 | Rule ends in | Applied | Hook |
@@ -137,7 +142,7 @@ Lengths are pixels at 100% zoom: `px` are written as rems, a 16th of one, which 
 | a container (`#id`, `div`) | as the container is laid out, into its style or its hover style; `background-tint` only where Discord set a solid background | `Div`'s layout |
 | `svg` | as an `Svg` is laid out, into its style; with no position in the selector, also its color as any icon is painted | `Svg`'s layout |
 | `node` | into the style the box hands the layout engine | the layout request, which also reads the rem size painted `px` lengths follow |
-| `::text`, `::icon`, `::image`, `::box` | as GPUI paints it, on a copy of the color, corners or quad; so `::text` takes a color, not a font | `Window::paint_glyph`, `paint_svg`, `paint_image`, `paint_quad` |
+| `::text`, `::icon`, `::image`, `::box`, `::thumb` | as GPUI paints it, on a copy of the color, corners or quad; so `::text` takes a color, not a font | `Window::paint_glyph`, `paint_svg`, `paint_image`, `paint_quad` |
 | `::before`, `::after` | as the container is laid out: a container of their own put first and last among its children and styled as containers are, which GPUI lays out, paints and drops with it; `position: absolute` places one against the container, and `#x::text` and `#x::box` reach what it paints as they reach `#x`'s own | `Div`'s layout |
 | `@font-face` | its file is read when the theme is applied and handed to GPUI's text system on Discord's UI thread; Discord's family is mapped as fonts are looked up | `TextSystem::add_fonts`, the font lookup |
 

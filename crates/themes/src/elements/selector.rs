@@ -29,6 +29,9 @@ pub enum Target {
    Icon,
    /// A background or border painted inside an element.
    Box,
+   /// The round handle of a slider painted inside an element: a filled box as
+   /// wide as it is high.
+   Thumb,
    /// An element of the theme's own, first among the element's children.
    Before,
    /// An element of the theme's own, last among the element's children.
@@ -36,13 +39,14 @@ pub enum Target {
 }
 
 impl Target {
-   const WORDS: [(&str, Self); 8] = [
+   const WORDS: [(&str, Self); 9] = [
       ("svg", Self::Svg),
       ("node", Self::Node),
       ("::text", Self::Text),
       ("::image", Self::Image),
       ("::icon", Self::Icon),
       ("::box", Self::Box),
+      ("::thumb", Self::Thumb),
       ("::before", Self::Before),
       ("::after", Self::After),
    ];
@@ -66,7 +70,13 @@ impl Target {
    pub const fn painted(self) -> bool {
       matches!(
          self,
-         Self::Text | Self::Image | Self::Icon | Self::Box | Self::Before | Self::After
+         Self::Text
+            | Self::Image
+            | Self::Icon
+            | Self::Box
+            | Self::Thumb
+            | Self::Before
+            | Self::After
       )
    }
 

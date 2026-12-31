@@ -13,7 +13,7 @@ use crate::{
 
 /// Non-color control variables that must never be passed as Mana color tokens.
 pub(crate) fn is_control_var(name: &str) -> bool {
-   name == "--radius-scale"
+   matches!(name, "--radius-scale" | "--slider-track-size")
 }
 
 /// High-level shorthand aliases that expand to semantic families rather than

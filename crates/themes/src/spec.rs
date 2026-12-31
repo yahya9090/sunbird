@@ -45,13 +45,16 @@ pub struct ResolvedPalette {
    pub mode:         ThemeMode,
    pub tokens:       BTreeMap<String, Color>,
    pub radius_scale: Option<f32>,
+   /// `--slider-track-size`, in whole pixels at 100% zoom. Less than a
+   /// slider's handle, which element rules tell from the track by its size.
+   pub slider_track: Option<f32>,
 }
 
 impl ResolvedPalette {
    #[must_use]
    #[allow(clippy::missing_const_for_fn)] // BTreeMap::is_empty is not const on stable
    pub fn is_active(&self) -> bool {
-      !self.tokens.is_empty() || self.radius_scale.is_some()
+      !self.tokens.is_empty() || self.radius_scale.is_some() || self.slider_track.is_some()
    }
 
    /// This palette with every translucent token laid over an opaque
@@ -84,6 +87,7 @@ impl ResolvedPalette {
          mode: self.mode,
          tokens,
          radius_scale: self.radius_scale,
+         slider_track: self.slider_track,
       }
    }
 }
@@ -100,6 +104,11 @@ fn parse_float(raw: Option<&str>, range: std::ops::RangeInclusive<f32>) -> Optio
 
 fn extract_radius_scale(vars: &BTreeMap<String, String>) -> Option<f32> {
    parse_float(vars.get("--radius-scale").map(String::as_str), 0.0..=2.5)
+}
+
+fn extract_slider_track(vars: &BTreeMap<String, String>) -> Option<f32> {
+   let (px, unit) = parse_number(vars.get("--slider-track-size")?.trim())?;
+   (unit == "px" && px.fract() == 0.0 && (2.0..=14.0).contains(&px)).then_some(px)
 }
 
 impl ThemeSpec {
@@ -209,6 +218,7 @@ impl ThemeSpec {
          mode,
          tokens,
          radius_scale,
+         slider_track: extract_slider_track(&resolved_vars),
       }
    }
 
@@ -247,6 +257,22 @@ mod tests {
       ThemeMode,
       params::Picked,
    };
+
+   #[test]
+   fn a_slider_track_is_a_few_whole_pixels() {
+      for (value, px) in [
+         ("14px", Some(14.0)),
+         ("var(--n)", Some(8.0)),
+         ("15px", None),
+         ("6.5px", None),
+         ("50%", None),
+      ] {
+         let css = format!(":root {{ --n: 8px; --slider-track-size: {value}; }}");
+         let resolved = ThemeSpec::parse_css(&css).resolve(ThemeMode::Dark);
+         assert_eq!(resolved.slider_track, px, "{value}");
+         assert!(resolved.tokens.is_empty(), "{value}");
+      }
+   }
 
    #[test]
    fn finds_a_background_shader_outside_comments() {

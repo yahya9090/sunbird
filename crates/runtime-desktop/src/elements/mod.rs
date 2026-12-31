@@ -543,7 +543,9 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
       // Header icons and the message box measure their bounds here.
       (
          quad,
-         ending(Target::Box) || lens || row || measure_icons() || measure_composer() || voicing(),
+         ending(Target::Box)
+            || ending(Target::Thumb)
+            || lens || row || measure_icons() || measure_composer() || voicing(),
       ),
    ]
 }
@@ -580,8 +582,15 @@ fn sync(sheet: Option<&Sheet>) {
 /// only the layout request reads.
 fn paints_px(sheet: &Sheet) -> bool {
    sheet.rules.iter().any(|rule| {
-      matches!(rule.target(), Target::Box | Target::Icon | Target::Image)
-         && rule.props.iter().any(|prop| matches!(prop, Prop::Edge(_, _, Len::Px(_))))
+      matches!(
+         rule.target(),
+         Target::Box | Target::Thumb | Target::Icon | Target::Image
+      ) && rule.props.iter().any(|prop| {
+         matches!(
+            prop,
+            Prop::Edge(_, _, Len::Px(_)) | Prop::Size(_, _, Len::Px(_))
+         )
+      })
    })
 }
 

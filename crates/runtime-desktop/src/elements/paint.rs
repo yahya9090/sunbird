@@ -24,9 +24,11 @@ use phoenix_sigs::{
 use phoenix_themes::elements::{
    Sheet,
    props::{
+      Axis,
       Edges,
       Len,
       Prop,
+      Sizes,
    },
    selector::{
       Level,
@@ -58,7 +60,13 @@ const GLYPH: usize = 0;
 pub const IMAGE: usize = 1;
 const SVG: usize = 2;
 pub const QUAD: usize = 3;
-const ENDINGS: [Target; 4] = [Target::Text, Target::Image, Target::Icon, Target::Box];
+/// Where the rules for a slider's handle are matched, which the quad hook paints.
+const THUMB: usize = 4;
+const ENDINGS: [Target; 5] =
+   [Target::Text, Target::Image, Target::Icon, Target::Box, Target::Thumb];
+/// How wide a slider's handle is at 100% zoom, at rest and under the pointer
+/// and between them.
+const THUMB_PX: std::ops::RangeInclusive<f32> = 15.0..=21.0;
 
 pub static HOOKS: [Hook; 4] = [
    hook!("paint glyph", painted::<GLYPH>),
@@ -80,7 +88,7 @@ thread_local! {
    /// The rules each hook matched for the names on the last ID stack it saw.
    /// The glyphs of one run of text come one after another under the same
    /// stack.
-   static MEMO: RefCell<[Memo; 4]> = RefCell::new(Default::default());
+   static MEMO: RefCell<[Memo; ENDINGS.len()]> = RefCell::new(Default::default());
 }
 
 #[derive(Default)]
@@ -185,7 +193,10 @@ unsafe fn repaint(kind: usize, x: &mut [usize; INTS]) {
       // SAFETY: the caller's arguments of `paint_image`.
       unsafe { super::gray::paint(stack, x) };
    }
-   let wanted = |sheet: &Sheet| sheet.index.any_ending_in(ENDINGS[kind]);
+   let wanted = |sheet: &Sheet| {
+      sheet.index.any_ending_in(ENDINGS[kind])
+         || kind == QUAD && sheet.index.any_ending_in(Target::Thumb)
+   };
    let (Some(sheet), Some(found)) = (sheet(wanted), FOUND.get()) else {
       return;
    };
@@ -195,19 +206,34 @@ unsafe fn repaint(kind: usize, x: &mut [usize; INTS]) {
    };
    let subject = found.paints.subject[kind];
    let _ = MEMO.try_with(|memo| {
-      let mut memo = memo.borrow_mut();
-      let memo = &mut memo[kind];
-      matched(memo, &sheet, sheet.generation, kind, stack);
-      let props = memo.rules.iter().flat_map(|&rule| sheet.rules[rule as usize].props.iter());
-      if memo.rules.is_empty() || x[subject] == 0 {
+      let mut memos = memo.borrow_mut();
+      if x[subject] == 0 {
          return;
       }
+      matched(&mut memos[kind], &sheet, sheet.generation, kind, stack);
+      let props = |memo: &Memo| {
+         let rules = memo.rules.clone();
+         rules.into_iter().flat_map(|rule| sheet.rules[rule as usize].props.iter())
+      };
       if kind == QUAD {
          // SAFETY: `paint_quad`'s `&PaintQuad`, of the shape `paints` read.
          let host = unsafe { Quad::read(x[subject] as *const u8, &found.paints.shape) };
+         let thumb = sheet.index.any_ending_in(Target::Thumb) && host.thumb();
+         if thumb {
+            matched(&mut memos[THUMB], &sheet, sheet.generation, THUMB, stack);
+         }
+         let thumb = thumb && !memos[THUMB].rules.is_empty();
+         if memos[QUAD].rules.is_empty() && !thumb {
+            return;
+         }
          let mut quad = host;
-         for prop in props {
+         for prop in props(&memos[QUAD]) {
             restyle(&mut quad, &host, prop);
+         }
+         if thumb {
+            for prop in props(&memos[THUMB]) {
+               reshape(&mut quad, &host, prop);
+            }
          }
          x[subject] = QUAD_COPY.with(|cell| {
             cell.set(quad.bytes);
@@ -215,9 +241,13 @@ unsafe fn repaint(kind: usize, x: &mut [usize; INTS]) {
          });
          return;
       }
+      let memo = &memos[kind];
+      if memo.rules.is_empty() {
+         return;
+      }
       // SAFETY: the color or corner radii the function reads, four floats.
       let mut floats = unsafe { (x[subject] as *const Floats).read_unaligned() };
-      for prop in props {
+      for prop in props(memo) {
          match prop {
             Prop::TextColor(color) => floats = color_to_hsla(*color, None),
             Prop::Edge(Edges::Radius, corner, len) => set(&mut floats, *corner, px(*len)),
@@ -410,6 +440,19 @@ impl Quad {
    fn bordered(&self) -> bool {
       self.get(self.shape.border_widths).iter().any(|&width| width > 0.0)
    }
+
+   /// Whether it is a filled circle the size of a slider's handle.
+   fn thumb(&self) -> bool {
+      let [_, _, width, height] = self.get(self.shape.bounds);
+      let zoom = at_zoom(1.0);
+      self.filled()
+         && (width - height).abs() < 0.5
+         && THUMB_PX.contains(&(width / zoom))
+         && self
+            .get(self.shape.corner_radii)
+            .iter()
+            .all(|&radius| radius >= width / 2.0 - 1.0)
+   }
 }
 
 /// Sets a part of `quad` whether it has it or not.
@@ -458,6 +501,28 @@ fn restyle(quad: &mut Quad, host: &Quad, prop: &Prop) {
    }
 }
 
+/// One `::thumb` declaration on a slider's handle: as [`restyle`], but it can
+/// get a border, and its width and height change around its middle.
+fn reshape(quad: &mut Quad, host: &Quad, prop: &Prop) {
+   match prop {
+      Prop::Size(Sizes::Size, axis, len) => {
+         let Some(px) = px(*len) else {
+            return;
+         };
+         let mut bounds = quad.get(quad.shape.bounds);
+         let side = match axis {
+            Axis::Width => 0,
+            Axis::Height => 1,
+         };
+         bounds[side] += (bounds[side + 2] - px) / 2.0;
+         bounds[side + 2] = px;
+         quad.set(quad.shape.bounds, bounds);
+      },
+      Prop::BorderColor(_) | Prop::Edge(Edges::BorderWidth, ..) => put(quad, prop),
+      _ => restyle(quad, host, prop),
+   }
+}
+
 #[cfg(test)]
 mod tests {
    use phoenix_themes::{
@@ -495,6 +560,20 @@ mod tests {
       quad.set(quad.shape.border_widths, widths);
       quad.set(quad.shape.corner_radii, [8.0; 4]);
       quad
+   }
+
+   #[test]
+   fn a_round_handle_is_reshaped_around_its_middle() {
+      let mut host = quad([0.0, 0.0, 1.0, 1.0], [0.0; 4]);
+      host.set(host.shape.bounds, [100.0, 50.0, 16.0, 16.0]);
+      assert!(host.thumb());
+      let mut handle = host;
+      for (axis, px) in [(Axis::Width, 4.0), (Axis::Height, 28.0)] {
+         reshape(&mut handle, &host, &Prop::Size(Sizes::Size, axis, Len::Px(px)));
+      }
+      assert_eq!(handle.get(handle.shape.bounds), [106.0, 44.0, 4.0, 28.0]);
+      host.set(host.shape.bounds, [100.0, 50.0, 300.0, 16.0]);
+      assert!(!host.thumb(), "a track");
    }
 
    #[test]

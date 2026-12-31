@@ -9,6 +9,10 @@
 //! glibc keeps what a program frees, in a heap for every few threads. Compiling
 //! plugins and indexing the executable free a lot of it at once, and so does
 //! Discord with every large server, so the heaps are trimmed from then on.
+//!
+//! Discord's own code goes too whenever nobody uses the window: what the last
+//! hour's clicks read is most of what it keeps, and the next ones read back
+//! only what they need.
 
 use std::{
    ffi::OsStr,
@@ -25,9 +29,14 @@ use std::{
 /// read the executable again.
 const AFTER: Duration = Duration::from_secs(60);
 /// By then the account is loaded, and what drawing it for the first time read
-/// goes too. Not again later: Discord would only wait for its own code.
+/// goes too. From then on only while Discord is idle, or it would wait for its
+/// own code.
 const AGAIN: Duration = Duration::from_secs(4 * 60);
-const HEAPS_EVERY: Duration = Duration::from_secs(10 * 60);
+const HEAPS_EVERY: Duration = Duration::from_secs(2 * 60);
+/// How many of those in a row the window's thread has to be idle for.
+const IDLE_FOR: u32 = 3;
+/// How much of a core that thread takes at most while nobody uses the window.
+const IDLE_SHARE: f64 = 0.05;
 /// The files read whole, besides the executable: the audio library, for
 /// `voice_boost`, and Sunbird, whose bundled plugins are compiled once.
 const LIBRARIES: [&str; 2] = ["libdiscord_media_core.so", "libphoenix.so"];
@@ -49,11 +58,41 @@ pub fn start() {
                before >> 20,
             );
          }
+         let mut idle = 0;
+         let mut used = window_time();
          loop {
             thread::sleep(HEAPS_EVERY);
             trim_heaps();
+            let now = window_time();
+            let busy = match (used, now) {
+               (Some(used), Some(now)) => {
+                  now.saturating_sub(used).as_secs_f64() > IDLE_SHARE * HEAPS_EVERY.as_secs_f64()
+               },
+               _ => true,
+            };
+            used = now;
+            idle = if busy { 0 } else { idle + 1 };
+            // Once for each time it falls idle.
+            if idle == IDLE_FOR
+               && let Ok(exe) = std::env::current_exe()
+            {
+               let before = resident();
+               trim(&exe);
+               log::info!(
+                  "trim: idle, {} MB resident, {} MB before",
+                  resident() >> 20,
+                  before >> 20,
+               );
+            }
          }
       });
+}
+
+/// How long the thread of Discord's windows, the process's first, has run.
+fn window_time() -> Option<Duration> {
+   let process = std::process::id();
+   let stat = std::fs::read_to_string(format!("/proc/self/task/{process}/schedstat")).ok()?;
+   Some(Duration::from_nanos(stat.split_ascii_whitespace().next()?.parse().ok()?))
 }
 
 /// Returns the free pages of every heap to the system.
@@ -122,6 +161,11 @@ fn resident() -> usize {
       .ok()
       .and_then(|text| text.split_ascii_whitespace().nth(1)?.parse::<usize>().ok())
       .map_or(0, |pages| pages << 12)
+}
+
+#[test]
+fn the_window_threads_time_is_known() {
+   assert!(window_time().is_some_and(|time| time > Duration::ZERO));
 }
 
 #[test]

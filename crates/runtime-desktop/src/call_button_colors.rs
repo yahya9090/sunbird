@@ -3,7 +3,8 @@
 //! the others', white over whatever is behind them. While a theme is on, each
 //! kind takes the tokens it stands for here: `control-overlay-secondary-*` for
 //! a button at rest, `control-overlay-primary-*` for one that is on and
-//! `*-voice-muted` for a muted one.
+//! `togglebutton-critical-*-selected` for a muted one, since `*-voice-muted` also
+//! colors the small marks beside whoever is muted, on any surface.
 
 use std::sync::{
    OnceLock,
@@ -22,9 +23,9 @@ const TOKENS: [&str; 9] = [
    "control-overlay-primary-background-default",
    "control-overlay-primary-icon-default",
    "control-overlay-primary-background-hover",
-   "background-voice-muted",
-   "icon-voice-muted",
-   "control-critical-secondary-background-hover",
+   "togglebutton-critical-background-selected",
+   "togglebutton-critical-icon-selected",
+   "togglebutton-critical-background-selected-hover",
 ];
 /// `#FFFFFF1A`, the neutral kind's fill.
 const NEUTRAL: u32 = 0xFFFF_FF1A;

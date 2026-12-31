@@ -415,6 +415,11 @@ pub static FIXED_COLOR: Locator<locate::fixed_color::FixedColor> =
       locate::fixed_color::fixed_color(ix)
    });
 #[cfg(all(target_os = "linux", x86_desktop))]
+pub static SLIDER_TRACK: Locator<Vec<locate::slider_track::TrackLoad>> =
+   Locator::new("slider_track::slider_track", |ix| {
+      locate::slider_track::slider_track(ix)
+   });
+#[cfg(all(target_os = "linux", x86_desktop))]
 pub static CALL_BUTTON: Locator<locate::fixed_color::CallButton> =
    Locator::new("fixed_color::call_button", |ix| {
       locate::fixed_color::call_button(ix)
@@ -684,6 +689,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
       &SPEAKING,
       #[cfg(all(target_os = "linux", x86_desktop))]
       &FIXED_COLOR,
+      #[cfg(all(target_os = "linux", x86_desktop))]
+      &SLIDER_TRACK,
       #[cfg(all(target_os = "linux", x86_desktop))]
       &CALL_BUTTON,
       #[cfg(all(windows, x86_desktop))]

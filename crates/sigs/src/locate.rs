@@ -159,6 +159,8 @@ pub mod voice_settings;
 #[cfg(desktop_locators)]
 pub mod fixed_color;
 #[cfg(desktop_locators)]
+pub mod slider_track;
+#[cfg(desktop_locators)]
 pub mod titlebar;
 #[cfg(desktop_locators)]
 pub mod tokio;
@@ -1009,6 +1011,22 @@ pub const LOCATORS: &[Locator] = &[
             let saturate = found.saturate.ok_or("no function of its own saturates")?;
             let saturate = hookable(ix, saturate)?;
             hookable(ix, found.color).map(|entry| format!("{found:x?}, {entry}, {saturate}"))
+         } else {
+            Ok("unsupported desktop target".to_owned())
+         }
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "slider track",
+      families: DESKTOP,
+      run:      |ix| {
+         use phoenix_hook::image::Format;
+         if redraw_desktop(ix) && ix.image.format == Format::Elf {
+            let loads = slider_track::slider_track(ix)?;
+            let constant = slider_track::constant_of(ix.image, loads[0].constant, 14.0)
+               .ok_or("no other size near a slider's")?;
+            Ok(format!("{loads:x?}, 14 px at {constant:#x}"))
          } else {
             Ok("unsupported desktop target".to_owned())
          }

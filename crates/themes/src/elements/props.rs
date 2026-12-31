@@ -463,6 +463,9 @@ pub(crate) const fn accepts(target: Target, block: Block, prop: &Prop) -> bool {
       (Target::Text | Target::Icon, Block::Set) => matches!(prop, TextColor(_)),
       (Target::Image, Block::Set) => matches!(prop, Edge(Edges::Radius, ..)),
       (Target::Box, Block::Set) => rectangle || matches!(prop, BackgroundTint(_)),
+      (Target::Thumb, Block::Set) => {
+         rectangle || matches!(prop, BackgroundTint(_) | Size(Sizes::Size, ..))
+      },
       (Target::Before | Target::After, Block::Set) => {
          rectangle
             || font
@@ -596,6 +599,7 @@ mod tests {
          (Target::Icon, "c", ""),
          (Target::Image, "r", ""),
          (Target::Box, "bTkwr", ""),
+         (Target::Thumb, "bTkwrs", ""),
          (Target::Before, "bckwrpisoaft", ""),
          (Target::After, "bckwrpisoaft", ""),
       ] {

@@ -1053,6 +1053,17 @@ pub fn reload_active() -> Result<Option<bool>, String> {
    showing.show().map(Some)
 }
 
+/// On the UI thread only.
+fn sync_slider_track(state: &ThemeState) {
+   #[cfg(all(target_os = "linux", x86_desktop))]
+   if let Some(base) = &state.base {
+      let spec = state.active_spec.as_ref();
+      crate::slider_track::set(spec.and_then(|spec| spec.for_mode(base.base_mode).slider_track));
+   }
+   #[cfg(not(all(target_os = "linux", x86_desktop)))]
+   let _ = state;
+}
+
 fn sync_radius_scale(scale: Option<f32>) -> u32 {
    let bits = scale
       .filter(|s| s.is_finite())
@@ -1488,6 +1499,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
    let built = {
       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
       state.applied += 1;
+      sync_slider_track(&state);
       let Some(base) = &state.base else {
          return;
       };
@@ -1880,6 +1892,7 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
       };
 
       state.applied += 1;
+      sync_slider_track(&state);
       let base = state.base.as_ref().expect("just inserted or preserved");
       let base_mode = base.base_mode;
       let base_raw = base.raw.clone();

@@ -89,6 +89,7 @@ pub unsafe extern "system" fn DllMain(
 extern "C" fn init() {
    #[cfg(target_os = "linux")]
    if linux::claim() {
+      linux::bound_heaps();
       desktop();
    }
    #[cfg(target_os = "macos")]
@@ -611,6 +612,25 @@ mod linux {
          unpreload(Path::new(OsStr::from_bytes(path.to_bytes())));
       }
       client
+   }
+
+   /// Has glibc keep less of what Discord frees. It opens a heap for nearly
+   /// each of Discord's hundred threads, up to eight for every core, and
+   /// after freeing a large buffer it takes the next ones from those heaps,
+   /// where a small block behind one keeps it from going back.
+   pub fn bound_heaps() {
+      /// Fewer make threads wait for each other's heap.
+      #[cfg(target_env = "gnu")]
+      const HEAPS: i32 = 8;
+      /// What is larger is mapped on its own, and unmapped when freed.
+      #[cfg(target_env = "gnu")]
+      const MAPPED: i32 = 1 << 20;
+      #[cfg(target_env = "gnu")]
+      // SAFETY: takes the main heap's lock and sets its limits.
+      unsafe {
+         libc::mallopt(libc::M_ARENA_MAX, HEAPS);
+         libc::mallopt(libc::M_MMAP_THRESHOLD, MAPPED);
+      }
    }
 
    /// Sets `TZ` from `/etc/localtime`'s resolved path. Discord's clock names
