@@ -21,7 +21,7 @@ Copy any file into `~/.local/share/discord-phoenix/sunbird/plugins/` or install 
 - `0006-update-point-in-app-updater-loader-version.json-at-f.patch` — fork in-app updater
 - `0007-runtime-desktop-add-isolated-iiDiscordVoice-Unix-soc.patch` — Linux Unix-socket bridge for Quickshell/II (`$XDG_RUNTIME_DIR/ii-discord-voice-vencord.sock`)
 - `0008` to `0013` — AlwaysTrust, read-all icon, the live iiDiscordVoice bridge, slider locator
-- `0014` on — real push to talk, per-user volume and speaking in the bridge, release workflow fix
+- `0014` — real push to talk, per-user volume and speaking in the bridge
 
 ## Patches for sunbird-tools/plugins (`fork-plugins/plugins-repo/*.patch`)
 - `0001-mention-avatars-linux.patch` — Linux x86_64 port. Its native library is an asset of the

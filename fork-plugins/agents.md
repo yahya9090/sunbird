@@ -6,7 +6,9 @@ this file holds what is only true here. Target: Discord Phoenix 2.0.102204, Linu
 ## Layout
 - Branch `patched` = upstream `main` + the stack in `patches/`. Keep commits rebasable: new files over
   edits, one feature per commit. After committing, export with
-  `git format-patch -1 --start-number <n> -o patches`.
+  `git format-patch -1 --start-number <n> -o patches`. Export only changes to upstream's files:
+  `sync-upstream.yml` applies the stack to a clean upstream and copies `patches/`, `fork-plugins/` and
+  the two fork workflows over itself.
 - `fork-plugins/*.js`: JS plugins. `fork-plugins/plugins-repo/`: patches against sunbird-tools/plugins.
 - `crates/runtime-desktop/src/ii_discord_voice.rs`: the Quickshell/II voice bridge, speaking the Vencord
   companion's protocol. `voice_settings.rs` beside it calls Discord's own functions.

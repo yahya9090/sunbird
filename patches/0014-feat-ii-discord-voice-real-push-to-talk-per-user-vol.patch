@@ -1,0 +1,1060 @@
+From e246fcdc78bbbc941647237926929aec59110a08 Mon Sep 17 00:00:00 2001
+From: yahya9090 <yahya9090@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 19:35:22 +0300
+Subject: [PATCH 14/16] feat(ii-discord-voice): real push to talk, per-user
+ volume and speaking
+
+The bridge stored volumes and edited device_prefs.json, which Discord never read back. It now calls the functions Discord's RPC server uses, on Discord's runtime, reads the settings back, and hooks the RPC speaking event. Features are advertised only when the locators hit.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/runtime-desktop/src/discord.rs         |   1 +
+ .../runtime-desktop/src/discord/outgoing.rs   |  38 +++
+ .../runtime-desktop/src/ii_discord_voice.rs   | 257 ++++++++++-----
+ crates/runtime-desktop/src/lib.rs             |   4 +
+ crates/runtime-desktop/src/located.rs         |  12 +
+ crates/runtime-desktop/src/voice_settings.rs  | 309 ++++++++++++++++++
+ crates/sigs/src/locate.rs                     |  28 ++
+ crates/sigs/src/locate/voice_settings.rs      | 182 +++++++++++
+ 8 files changed, 746 insertions(+), 85 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/voice_settings.rs
+ create mode 100644 crates/sigs/src/locate/voice_settings.rs
+
+diff --git a/crates/runtime-desktop/src/discord.rs b/crates/runtime-desktop/src/discord.rs
+index c5a792a5..7c672b92 100644
+--- a/crates/runtime-desktop/src/discord.rs
++++ b/crates/runtime-desktop/src/discord.rs
+@@ -60,6 +60,7 @@ use phoenix_sigs::locate::http;
+ use serde::Deserialize;
+ 
+ mod outgoing;
++pub use outgoing::on_runtime;
+ 
+ use crate::{
+    clients,
+diff --git a/crates/runtime-desktop/src/discord/outgoing.rs b/crates/runtime-desktop/src/discord/outgoing.rs
+index a3923f16..a57aade2 100644
+--- a/crates/runtime-desktop/src/discord/outgoing.rs
++++ b/crates/runtime-desktop/src/discord/outgoing.rs
+@@ -1048,9 +1048,44 @@ struct Job {
+ 
+ enum Message {
+    Request(Box<Job>),
++   /// Something else to run in Discord's runtime.
++   Run(Box<dyn FnOnce() + Send>),
+    Wake,
+ }
+ 
++/// Runs `call` on the request thread, in Discord's runtime, and waits for it.
++///
++/// `call` must not block, as it holds up every plugin request.
++pub fn on_runtime<T: Send + 'static>(
++   call: impl FnOnce() -> T + Send + 'static,
++) -> Result<T, DiscordError> {
++   let failed = |why: &str| {
++      DiscordError::Network {
++         path:    String::new(),
++         message: why.to_owned(),
++      }
++   };
++   let runtime = runtime()?;
++   if current_handle(runtime).map(release_handle).is_some() {
++      return Err(failed("asked from one of Discord's own threads, which must never wait on it"));
++   }
++   // The request thread enters the runtime once, so it must not start before
++   // there is one.
++   if HANDLE.get().is_none() {
++      return Err(failed("Discord's runtime hasn't sent a request of its own yet"));
++   }
++   let (reply, answer) = mpsc::sync_channel(1);
++   worker()
++      .map_err(|why| failed(&why))?
++      .send(Message::Run(Box::new(move || {
++         let _ = reply.send(call());
++      })))
++      .map_err(|_| failed("the request thread is gone"))?;
++   answer
++      .recv_timeout(Duration::from_secs(5))
++      .map_err(|_| failed("Discord's runtime did not run it"))
++}
++
+ fn worker() -> Result<&'static Sender<Message>, String> {
+    static WORKER: OnceLock<Result<Sender<Message>, String>> = OnceLock::new();
+    WORKER
+@@ -1133,6 +1168,9 @@ fn serve(receiver: &Receiver<Message>, sender: Sender<Message>) {
+          (Ok(Message::Request(job)), Err(why)) => {
+             let _ = job.reply.send(Err(Failure::Other(why.clone())));
+          },
++         (Ok(Message::Run(call)), Ok(_)) => call(),
++         // Dropping it tells the caller.
++         (Ok(Message::Run(_)), Err(_)) => {},
+          (Ok(Message::Wake) | Err(RecvTimeoutError::Timeout), _) => {},
+          (Err(RecvTimeoutError::Disconnected), _) => return,
+       }
+diff --git a/crates/runtime-desktop/src/ii_discord_voice.rs b/crates/runtime-desktop/src/ii_discord_voice.rs
+index 62d1eede..a0d4747f 100644
+--- a/crates/runtime-desktop/src/ii_discord_voice.rs
++++ b/crates/runtime-desktop/src/ii_discord_voice.rs
+@@ -7,11 +7,18 @@
+ //! Subscribes to `READY`, `GUILD_CREATE`, `CHANNEL_CREATE`,
+ //! `VOICE_STATE_UPDATE`, `VOICE_STATE_UPDATE_BATCH`, and `MESSAGE_CREATE` via
+ //! `phoenix_runtime::gateway::set_native_tap` so Quickshell receives live
+-//! voice channel, participant, mute/deaf, and DM/mention notice updates with
+-//! zero polling or extra binary locators.
++//! voice channel, participant, mute/deaf, and DM/mention notice updates.
++//!
++//! The input mode, users' volumes and local mutes, and who is speaking come
++//! from Discord's own functions ([`crate::voice_settings`]), so what Quickshell
++//! shows is what Discord applies. The input mode and volumes have no event, so
++//! they are read every [`REFRESH`] while Quickshell is connected.
+ 
+ use std::{
+-   collections::HashMap,
++   collections::{
++      HashMap,
++      HashSet,
++   },
+    io::{
+       BufRead,
+       BufReader,
+@@ -51,7 +58,8 @@ const EVENTS: &[&str] = &[
+    "VOICE_STATE_UPDATE_BATCH",
+    "MESSAGE_CREATE",
+ ];
+-const FEATURES: &[&str] = &["userVoice", "inputMode", "messageNotices"];
++/// How often settings changed in Discord itself are looked for.
++const REFRESH: Duration = Duration::from_secs(2);
+ 
+ #[derive(Clone, Default)]
+ struct UserInfo {
+@@ -84,71 +92,119 @@ struct VoiceState {
+    channels:       HashMap<String, ChannelInfo>,
+    nicks:          HashMap<(String, String), String>, // (guild_id, user_id) -> nick
+    voice_by_user:  HashMap<String, VoiceEntry>,
+-   user_volumes:   HashMap<String, u32>,
+-   user_mutes:     HashMap<String, bool>,
+-   input_mode:     String,
++   /// How users sound here, as last read from Discord.
++   heard:          HashMap<u64, Heard>,
++   speaking:       HashSet<u64>,
++   /// Whether push to talk is on, once Discord has said.
++   push_to_talk:   Option<bool>,
+    current_mute:   bool,
+    current_deaf:   bool,
+ }
+ 
+-fn device_prefs_path() -> Option<PathBuf> {
+-   let home = std::env::var_os("HOME")?;
+-   Some(PathBuf::from(home).join(".local/share/discord-phoenix/device_prefs.json"))
+-}
++#[cfg(x86_desktop)]
++use crate::voice_settings::{
++   self,
++   User as Heard,
++};
++#[cfg(not(x86_desktop))]
++use self::unsupported::{
++   self as voice_settings,
++   User as Heard,
++};
+ 
+-fn read_input_mode() -> String {
+-   let Some(path) = device_prefs_path() else {
+-      return "VOICE_ACTIVITY".to_owned();
+-   };
+-   let Ok(raw) = std::fs::read_to_string(path) else {
+-      return "VOICE_ACTIVITY".to_owned();
+-   };
+-   let Ok(root) = serde_json::from_str::<Value>(&raw) else {
+-      return "VOICE_ACTIVITY".to_owned();
++/// Stands in where the voice settings are not located, so the features are not
++/// offered.
++#[cfg(not(x86_desktop))]
++mod unsupported {
++   use std::collections::HashMap;
++
++   use phoenix_runtime::discord::DiscordError;
++
++   #[derive(Clone, Copy, Debug, PartialEq)]
++   pub struct User {
++      pub volume: f64,
++      pub muted:  bool,
++   }
++
++   impl Default for User {
++      fn default() -> Self {
++         Self {
++            volume: 100.0,
++            muted:  false,
++         }
++      }
++   }
++
++   const ERROR: DiscordError = DiscordError::NotInBuild {
++      what: "the voice settings",
+    };
+-   let ptt = root
+-      .get("desktop.voice")
+-      .and_then(Value::as_str)
+-      .and_then(|s| serde_json::from_str::<Value>(s).ok())
+-      .and_then(|v| v.get("push_to_talk").and_then(Value::as_bool))
+-      .unwrap_or(false);
+-   if ptt {
+-      "PUSH_TO_TALK".to_owned()
+-   } else {
+-      "VOICE_ACTIVITY".to_owned()
++
++   pub fn supported() -> bool {
++      false
++   }
++
++   pub fn push_to_talk() -> Result<bool, DiscordError> {
++      Err(ERROR)
++   }
++
++   pub fn set_push_to_talk(_: bool) -> Result<(), DiscordError> {
++      Err(ERROR)
++   }
++
++   pub fn set_user(_: u64, _: u64, _: Option<bool>, _: Option<f64>) -> Result<(), DiscordError> {
++      Err(ERROR)
++   }
++
++   pub fn users(_: u64) -> Result<HashMap<u64, User>, DiscordError> {
++      Err(ERROR)
+    }
+ }
+ 
+-fn write_input_mode(mode: &str) {
+-   let want_ptt = mode == "PUSH_TO_TALK";
+-   let Some(path) = device_prefs_path() else {
+-      return;
+-   };
+-   let Ok(raw) = std::fs::read_to_string(&path) else {
+-      return;
+-   };
+-   let Ok(mut root) = serde_json::from_str::<Value>(&raw) else {
+-      return;
+-   };
+-   let Some(voice_str) = root.get("desktop.voice").and_then(Value::as_str) else {
+-      return;
+-   };
+-   let Ok(mut voice_obj) = serde_json::from_str::<Value>(voice_str) else {
++/// Notes that `user` in the call started or stopped speaking.
++#[cfg_attr(not(x86_desktop), expect(dead_code, reason = "nothing reports it there"))]
++pub fn on_speaking(user: u64, on: bool) {
++   let changed = state_lock().lock().is_ok_and(|mut st| {
++      if on {
++         st.speaking.insert(user)
++      } else {
++         st.speaking.remove(&user)
++      }
++   });
++   if changed {
++      push(Outbound::State);
++   }
++}
++
++/// Reads the input mode and users' volumes again, and tells Quickshell when
++/// one changed.
++fn refresh() {
++   if !voice_settings::supported() {
+       return;
+-   };
+-   if let Some(map) = voice_obj.as_object_mut() {
+-      map.insert("push_to_talk".to_owned(), Value::Bool(want_ptt));
+    }
+-   if let (Some(root_map), Ok(new_voice)) =
+-      (root.as_object_mut(), serde_json::to_string(&voice_obj))
+-   {
+-      root_map.insert("desktop.voice".to_owned(), Value::String(new_voice));
+-      let tmp = path.with_extension("json.ii-tmp");
+-      if let Ok(out) = serde_json::to_vec(&root)
+-         && std::fs::write(&tmp, out).is_ok()
++   let own = state_lock()
++      .lock()
++      .ok()
++      .and_then(|st| st.me.as_ref()?.id.parse::<u64>().ok());
++   let mode = voice_settings::push_to_talk();
++   let heard = own.map(voice_settings::users);
++   let changed = state_lock().lock().is_ok_and(|mut st| {
++      let mut changed = false;
++      if let Ok(on) = mode
++         && st.push_to_talk != Some(on)
++      {
++         st.push_to_talk = Some(on);
++         changed = true;
++      }
++      if let Some(Ok(heard)) = heard
++         && st.heard != heard
+       {
+-         let _ = std::fs::rename(tmp, path);
++         st.heard = heard;
++         changed = true;
+       }
++      changed
++   });
++   if changed {
++      push(Outbound::State);
+    }
+ }
+ 
+@@ -287,6 +343,17 @@ fn apply_voice_state(st: &mut VoiceState, vs: &Value, fallback_guild: &str) {
+       if g.is_empty() { fallback_guild.to_owned() } else { g }
+    };
+ 
++   // Nobody says that someone who left or moved stopped speaking.
++   if st.voice_by_user.get(&user_id).is_some_and(|entry| entry.channel_id != channel_id)
++      && let Ok(user) = user_id.parse::<u64>()
++   {
++      if st.me.as_ref().is_some_and(|me| me.id == user_id) {
++         st.speaking.clear();
++      } else {
++         st.speaking.remove(&user);
++      }
++   }
++
+    if channel_id.is_empty() {
+       st.voice_by_user.remove(&user_id);
+    } else {
+@@ -526,6 +593,8 @@ fn build_state_line() -> String {
+                .or_else(|| u.map(|u| u.nick.as_str()).filter(|s| !s.is_empty()))
+                .unwrap_or(username);
+             let avatar = u.map(|u| u.avatar.as_str()).unwrap_or("");
++            let id = e.user_id.parse::<u64>().unwrap_or(0);
++            let heard = st.heard.get(&id).copied().unwrap_or_default();
+             json!({
+                "id": e.user_id,
+                "username": username,
+@@ -533,9 +602,9 @@ fn build_state_line() -> String {
+                "avatar": avatar,
+                "mute": e.mute,
+                "deaf": e.deaf,
+-               "speaking": false,
+-               "volume": st.user_volumes.get(&e.user_id).copied().unwrap_or(100),
+-               "localMute": st.user_mutes.get(&e.user_id).copied().unwrap_or(false),
++               "speaking": st.speaking.contains(&id),
++               "volume": heard.volume.round(),
++               "localMute": heard.muted,
+             })
+          })
+          .collect();
+@@ -560,10 +629,15 @@ fn build_state_line() -> String {
+       })
+    });
+ 
+-   let input_mode = if st.input_mode.is_empty() {
+-      read_input_mode()
+-   } else {
+-      st.input_mode.clone()
++   let mut features = vec!["messageNotices"];
++   if voice_settings::supported() {
++      features.extend(["userVoice", "inputMode"]);
++   }
++   // Quickshell hides the switch while this is empty.
++   let input_mode = match st.push_to_talk {
++      Some(true) => "PUSH_TO_TALK",
++      Some(false) => "VOICE_ACTIVITY",
++      None => "",
+    };
+ 
+    let payload = json!({
+@@ -572,7 +646,7 @@ fn build_state_line() -> String {
+          "version": 1,
+          "backend": "vencord",
+          "timestamp": now_ms(),
+-         "features": FEATURES,
++         "features": features,
+          "user": user_val,
+          "channel": channel_val,
+          "users": users_val,
+@@ -591,10 +665,13 @@ fn handle_command(line: &str) {
+    if val.get("type").and_then(Value::as_str) != Some("command") {
+       return;
+    }
+-   let (cur_mute, cur_deaf) = state_lock()
++   let (cur_mute, cur_deaf, own) = state_lock()
+       .lock()
+-      .map(|s| (s.current_mute, s.current_deaf))
+-      .unwrap_or((false, false));
++      .map(|s| {
++         let own = s.me.as_ref().and_then(|me| me.id.parse::<u64>().ok());
++         (s.current_mute, s.current_deaf, own)
++      })
++      .unwrap_or((false, false, None));
+ 
+    if let Some(want_mute) = val.get("mute").and_then(Value::as_bool)
+       && want_mute != cur_mute
+@@ -608,33 +685,31 @@ fn handle_command(line: &str) {
+    {
+       log::warn!("ii-discord-voice: toggleDeafen failed: {err}");
+    }
+-   let mut push_state = false;
++   let mut changed = false;
+    if let Some(mode) = val.get("inputMode").and_then(Value::as_str)
+       && matches!(mode, "PUSH_TO_TALK" | "VOICE_ACTIVITY")
+    {
+-      write_input_mode(mode);
+-      if let Ok(mut st) = state_lock().lock() {
+-         st.input_mode = mode.to_owned();
++      match voice_settings::set_push_to_talk(mode == "PUSH_TO_TALK") {
++         Ok(()) => changed = true,
++         Err(err) => log::warn!("ii-discord-voice: input mode: {err}"),
+       }
+-      push_state = true;
+    }
+    if let Some(uv) = val.get("userVoice").and_then(Value::as_object)
+-      && let Some(uid) = uv.get("userId").and_then(Value::as_str)
+-      && !uid.is_empty()
++      && let Some(user) = uv
++         .get("userId")
++         .and_then(Value::as_str)
++         .and_then(|id| id.parse::<u64>().ok())
++      && let Some(own) = own
+    {
+-      if let Ok(mut st) = state_lock().lock() {
+-         if let Some(vol) = uv.get("volume").and_then(Value::as_f64) {
+-            st.user_volumes
+-               .insert(uid.to_owned(), vol.clamp(0.0, 200.0).round() as u32);
+-         }
+-         if let Some(m) = uv.get("mute").and_then(Value::as_bool) {
+-            st.user_mutes.insert(uid.to_owned(), m);
+-         }
++      let volume = uv.get("volume").and_then(Value::as_f64);
++      let muted = uv.get("mute").and_then(Value::as_bool);
++      match voice_settings::set_user(own, user, muted, volume) {
++         Ok(()) => changed = true,
++         Err(err) => log::warn!("ii-discord-voice: user volume: {err}"),
+       }
+-      push_state = true;
+    }
+-   if push_state {
+-      push(Outbound::State);
++   if changed {
++      refresh();
+    }
+ }
+ 
+@@ -644,6 +719,18 @@ pub fn start() {
+    }
+    gateway::set_native_tap(on_gateway_event, EVENTS);
+ 
++   std::thread::Builder::new()
++      .name("ii-discord-voice-settings".to_owned())
++      .spawn(|| {
++         loop {
++            std::thread::sleep(REFRESH);
++            if tx_slot().lock().is_ok_and(|slot| slot.is_some()) {
++               refresh();
++            }
++         }
++      })
++      .ok();
++
+    std::thread::Builder::new()
+       .name("ii-discord-voice".to_owned())
+       .spawn(|| {
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index ec27c638..de113aeb 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -174,6 +174,8 @@ mod views;
+ mod voice;
+ #[cfg(any(x86_desktop, arm64_desktop))]
+ mod voice_join;
++#[cfg(all(target_os = "linux", x86_desktop))]
++mod voice_settings;
+ #[cfg(all(target_os = "linux", x86_desktop))] mod wheel;
+ #[cfg(all(target_os = "linux", x86_desktop))] mod window_track;
+ 
+@@ -639,6 +641,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+    feature("user_settings", || user_settings::install(&ix));
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+    feature("voice", || voice::install(&ix));
++   #[cfg(all(target_os = "linux", x86_desktop))]
++   feature("voice_settings", || voice_settings::install(&image, &ix));
+    #[cfg(all(windows, x86_desktop))]
+    feature("go_live_controls", || stream_source::install(&ix));
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
+index 0e33a484..be1941c1 100644
+--- a/crates/runtime-desktop/src/located.rs
++++ b/crates/runtime-desktop/src/located.rs
+@@ -404,6 +404,14 @@ pub static VOICE_CONTROLS: Locator<locate::voice_controls::VoiceControls> =
+    Locator::new("voice_controls::voice_controls", |ix| {
+       locate::voice_controls::voice_controls(ix)
+    });
++#[cfg(all(target_os = "linux", x86_desktop))]
++pub static VOICE_SETTINGS: Locator<locate::voice_settings::VoiceSettings> =
++   Locator::new("voice_settings::voice_settings", |ix| {
++      locate::voice_settings::voice_settings(ix)
++   });
++#[cfg(all(target_os = "linux", x86_desktop))]
++pub static SPEAKING: Locator<usize> =
++   Locator::new("voice_settings::speaking", |ix| locate::voice_settings::speaking(ix));
+ #[cfg(all(windows, x86_desktop))]
+ pub static GO_LIVE_CONTROLS: Locator<locate::stream_source::StreamControls> =
+    Locator::new("stream_source::controls", |ix| locate::stream_source::controls(ix));
+@@ -660,6 +668,10 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+       &MANA_THEME,
+       &MARK_READ,
+       &VOICE_CONTROLS,
++      #[cfg(all(target_os = "linux", x86_desktop))]
++      &VOICE_SETTINGS,
++      #[cfg(all(target_os = "linux", x86_desktop))]
++      &SPEAKING,
+       #[cfg(all(windows, x86_desktop))]
+       &GO_LIVE_CONTROLS,
+       &BUILTIN_TABLE,
+diff --git a/crates/runtime-desktop/src/voice_settings.rs b/crates/runtime-desktop/src/voice_settings.rs
+new file mode 100644
+index 00000000..4ea9a388
+--- /dev/null
++++ b/crates/runtime-desktop/src/voice_settings.rs
+@@ -0,0 +1,309 @@
++//! Push to talk and each user's volume and local mute, through the functions
++//! Discord's own settings page and RPC server use
++//! ([`phoenix_sigs::locate::voice_settings`]).
++//!
++//! They run on Discord's runtime, where its RPC server calls them.
++
++use std::{
++   collections::HashMap,
++   ffi::c_void,
++   mem,
++   ptr,
++   sync::OnceLock,
++};
++
++use phoenix_hook::image::Image;
++use phoenix_runtime::discord::DiscordError;
++use phoenix_sigs::locate::voice_settings::{
++   LOCAL_MUTES,
++   MAP_EDGES,
++   MAP_LEN,
++   PUSH_TO_TALK,
++   VOLUMES,
++   VoiceSettings,
++};
++
++static SETTINGS: OnceLock<VoiceSettings> = OnceLock::new();
++static SPEAKING: OnceLock<SpeakingFn> = OnceLock::new();
++
++/// Room for the results and the audio settings, which take at most 0x80 bytes.
++const OUT: usize = 0x200;
++/// The first word of a result that holds no error.
++const OK: u32 = u32::MAX;
++/// The most entries a B-tree node holds, and more levels than one can have.
++const NODE: usize = 11;
++const LEVELS: usize = 16;
++/// `Option<bool>`'s `None`.
++const NO_MUTE: u8 = 2;
++/// Where a B-tree node's keys start, after its parent.
++const KEYS: usize = 8;
++/// A `BTreeSet<u64>` leaf's length and edges, laid out as the map's without
++/// values.
++const SET_LEN: usize = MAP_LEN - NODE * 8;
++const SET_EDGES: usize = MAP_EDGES - NODE * 8;
++
++type SpeakingFn = extern "C" fn(*mut c_void, u64, u64, u8);
++type ModeFn = unsafe extern "C" fn(*const c_void) -> u64;
++type SetModeFn = unsafe extern "C" fn(*mut Out, *const c_void, u64) -> *mut Out;
++type AudioFn = unsafe extern "C" fn(*mut Out, *const c_void, u64) -> *mut Out;
++type DropFn = unsafe extern "C" fn(*mut Out);
++type ChangeFn = unsafe extern "C" fn(*mut Out, *const c_void, u64, *const Change) -> *mut Out;
++
++#[repr(C, align(16))]
++struct Out([u8; OUT]);
++
++/// `Option<f64>` as Discord lays it out.
++#[repr(C)]
++struct Volume {
++   some:    u32,
++   percent: f64,
++}
++
++/// What the change function's closure borrows.
++#[repr(C)]
++struct Change {
++   mute:   *const u8,
++   user:   *const u64,
++   volume: *const Volume,
++}
++
++/// How a user sounds here. Volume is in percent.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct User {
++   pub volume: f64,
++   pub muted:  bool,
++}
++
++impl Default for User {
++   fn default() -> Self {
++      Self {
++         volume: 100.0,
++         muted:  false,
++      }
++   }
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   match crate::located::VOICE_SETTINGS.get(ix) {
++      Ok(found) => drop(SETTINGS.set(found)),
++      Err(err) => log::warn!("voice settings: {err}"),
++   }
++   match crate::located::SPEAKING.get(ix) {
++      Ok(target) => {
++         // SAFETY: runs before Discord's threads, and `speaking` takes what the
++         // located function does.
++         let original = unsafe {
++            crate::hook::<SpeakingFn>(image, target, speaking as *const () as usize, "speaking")
++         };
++         if let Some(original) = original {
++            let _ = SPEAKING.set(original);
++         }
++      },
++      Err(err) => log::warn!("speaking: {err}"),
++   }
++}
++
++/// Whether push to talk and users' volumes can be read and changed.
++pub fn supported() -> bool {
++   SETTINGS.get().is_some()
++}
++
++extern "C" fn speaking(rpc: *mut c_void, channel: u64, user: u64, on: u8) {
++   crate::ii_discord_voice::on_speaking(user, on & 1 != 0);
++   if let Some(original) = SPEAKING.get() {
++      original(rpc, channel, user, on);
++   }
++}
++
++/// Runs `call` with the functions and a `&Client` on Discord's runtime.
++fn with_client<T: Send + 'static>(
++   call: impl FnOnce(&VoiceSettings, *const c_void) -> Result<T, DiscordError> + Send + 'static,
++) -> Result<T, DiscordError> {
++   let settings = *SETTINGS.get().ok_or(DiscordError::NotInBuild {
++      what: "the voice settings",
++   })?;
++   crate::discord::on_runtime(move || {
++      let client = crate::clients::for_front().ok_or(DiscordError::NoSession)?;
++      call(&settings, (&raw const client).cast())
++   })?
++}
++
++fn check(out: &Out, setting: &str) -> Result<(), DiscordError> {
++   if u32::from_ne_bytes([out.0[0], out.0[1], out.0[2], out.0[3]]) == OK {
++      Ok(())
++   } else {
++      Err(DiscordError::SettingRefused {
++         setting: setting.to_owned(),
++      })
++   }
++}
++
++pub fn push_to_talk() -> Result<bool, DiscordError> {
++   with_client(|settings, client| {
++      // SAFETY: the located getter, called with the `&Client` it takes.
++      let mode = unsafe { mem::transmute::<usize, ModeFn>(settings.input_mode)(client) };
++      Ok(mode & PUSH_TO_TALK != 0)
++   })
++}
++
++/// Turns push to talk on, or voice activity, and keeps the rest of the mode.
++pub fn set_push_to_talk(on: bool) -> Result<(), DiscordError> {
++   with_client(move |settings, client| {
++      let mut out = Out([0; OUT]);
++      // SAFETY: the located getter and setter, called with the `&Client` they
++      // take, a mode the getter returned but for its bool, and room for the
++      // result.
++      unsafe {
++         let mode = mem::transmute::<usize, ModeFn>(settings.input_mode)(client);
++         let mode = if on { mode | PUSH_TO_TALK } else { mode & !PUSH_TO_TALK };
++         mem::transmute::<usize, SetModeFn>(settings.set_input_mode)(&raw mut out, client, mode);
++      }
++      check(&out, "push to talk")
++   })
++}
++
++/// Changes how `user` sounds to the account `own`, which can't change itself.
++pub fn set_user(
++   own: u64,
++   user: u64,
++   muted: Option<bool>,
++   volume: Option<f64>,
++) -> Result<(), DiscordError> {
++   if own == user {
++      return Err(DiscordError::SettingRefused {
++         setting: "your own volume".to_owned(),
++      });
++   }
++   let volume = volume.filter(|percent| percent.is_finite());
++   with_client(move |settings, client| {
++      let mute = muted.map_or(NO_MUTE, u8::from);
++      let volume = Volume {
++         some:    u32::from(volume.is_some()),
++         percent: volume.unwrap_or(100.0).clamp(0.0, 200.0),
++      };
++      let change = Change {
++         mute:   &raw const mute,
++         user:   &raw const user,
++         volume: &raw const volume,
++      };
++      let mut out = Out([0; OUT]);
++      // SAFETY: the located function, called with the `&Client` it takes, the
++      // references its closure borrows and room for the result.
++      unsafe {
++         mem::transmute::<usize, ChangeFn>(settings.change_user)(
++            &raw mut out,
++            client,
++            own,
++            &raw const change,
++         );
++      }
++      check(&out, "user volume")
++   })
++}
++
++/// Everyone the account `own` muted here or gave another volume.
++pub fn users(own: u64) -> Result<HashMap<u64, User>, DiscordError> {
++   with_client(move |settings, client| {
++      let mut out = Out([0; OUT]);
++      let mut users = HashMap::<u64, User>::new();
++      // SAFETY: the located read fills `out` with audio settings, whose set and
++      // map the locator checked the places of. They are read before the drop
++      // function frees them, once.
++      unsafe {
++         mem::transmute::<usize, AudioFn>(settings.audio)(&raw mut out, client, own);
++         let at = (&raw const out).cast::<u8>();
++         walk(at.add(LOCAL_MUTES), SET_LEN, SET_EDGES, &mut |node, index| {
++            users.entry(key(node, index)).or_default().muted = true;
++         });
++         walk(at.add(VOLUMES), MAP_LEN, MAP_EDGES, &mut |node, index| {
++            let volume = node.add(KEYS + (NODE + index) * 8).cast::<f64>().read();
++            users.entry(key(node, index)).or_default().volume = volume;
++         });
++         mem::transmute::<usize, DropFn>(settings.drop_audio)(&raw mut out);
++      }
++      Ok(users)
++   })
++}
++
++/// # Safety
++///
++/// `node` is a B-tree node with `u64` keys and `index` under its length.
++unsafe fn key(node: *const u8, index: usize) -> u64 {
++   // SAFETY: forwarded from the caller.
++   unsafe { node.add(KEYS + index * 8).cast::<u64>().read() }
++}
++
++/// Calls `visit` with the node and index of each entry of the B-tree at `tree`.
++///
++/// # Safety
++///
++/// `tree` is a live `BTreeMap` or `BTreeSet` with `u64` keys, whose nodes keep
++/// their length and edges at `len` and `edges`.
++unsafe fn walk(
++   tree: *const u8,
++   len: usize,
++   edges: usize,
++   visit: &mut impl FnMut(*const u8, usize),
++) {
++   // SAFETY: a tree is its root, that node's height and the count of entries.
++   let (root, height) = unsafe {
++      (
++         tree.cast::<*const u8>().read(),
++         tree.add(8).cast::<usize>().read(),
++      )
++   };
++   if root.is_null() || height >= LEVELS {
++      return;
++   }
++   let mut nodes = vec![(root, height)];
++   while let Some((node, height)) = nodes.pop() {
++      // SAFETY: a live node, whose length says how many entries it holds.
++      let count = usize::from(unsafe { ptr::read_unaligned(node.add(len).cast::<u16>()) });
++      if count > NODE {
++         return;
++      }
++      for index in 0..count {
++         visit(node, index);
++      }
++      if height > 0 {
++         // SAFETY: an inner node has one more edge than entries.
++         nodes.extend((0..=count).map(|index| unsafe {
++            (
++               node.add(edges + index * 8).cast::<*const u8>().read(),
++               height - 1,
++            )
++         }));
++      }
++   }
++}
++
++#[test]
++fn a_map_reads_back() {
++   use std::collections::{
++      BTreeMap,
++      BTreeSet,
++   };
++
++   // std lays its own trees out the way Discord's build does, so a toolchain
++   // that moved a field fails here.
++   let map = (0..500_u64)
++      .map(|user| (user * 7, f64::from(u32::try_from(user % 200).unwrap_or(0))))
++      .collect::<BTreeMap<_, _>>();
++   let mut read = BTreeMap::new();
++   // SAFETY: a live map of the walked shape.
++   unsafe {
++      walk((&raw const map).cast(), MAP_LEN, MAP_EDGES, &mut |node, index| {
++         read.insert(key(node, index), node.add(KEYS + (NODE + index) * 8).cast::<f64>().read());
++      });
++   }
++   assert_eq!(read, map);
++   let set = (0..500_u64).map(|user| user * 3).collect::<BTreeSet<_>>();
++   let mut read = BTreeSet::new();
++   // SAFETY: a live set of the walked shape.
++   unsafe {
++      walk((&raw const set).cast(), SET_LEN, SET_EDGES, &mut |node, index| {
++         read.insert(key(node, index));
++      });
++   }
++   assert_eq!(read, set);
++}
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 5dd64f9d..aabdd891 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -153,6 +153,8 @@ pub mod voice_controls;
+ #[cfg(desktop_locators)]
+ pub mod voice_join;
+ #[cfg(desktop_locators)]
++pub mod voice_settings;
++#[cfg(desktop_locators)]
+ pub mod titlebar;
+ #[cfg(desktop_locators)]
+ pub mod tokio;
+@@ -980,6 +982,32 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "voice settings",
++      families: DESKTOP,
++      run:      |ix| {
++         use phoenix_hook::image::Format;
++         if redraw_desktop(ix) && ix.image.format == Format::Elf {
++            voice_settings::voice_settings(ix).map(|found| format!("{found:x?}"))
++         } else {
++            Ok("unsupported desktop target".to_owned())
++         }
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "voice speaking",
++      families: DESKTOP,
++      run:      |ix| {
++         use phoenix_hook::image::Format;
++         if redraw_desktop(ix) && ix.image.format == Format::Elf {
++            hookable(ix, voice_settings::speaking(ix)?)
++         } else {
++            Ok("unsupported desktop target".to_owned())
++         }
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "codec list",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/voice_settings.rs b/crates/sigs/src/locate/voice_settings.rs
+new file mode 100644
+index 00000000..41fc9819
+--- /dev/null
++++ b/crates/sigs/src/locate/voice_settings.rs
+@@ -0,0 +1,182 @@
++//! Discord's own reads and writes of the voice settings its RPC server and
++//! settings page change: the input mode, and the volume and local mute kept
++//! for each user.
++//!
++//! The input mode is one packed word: the push-to-talk release delay in its
++//! low four bytes, the voice threshold, whether push to talk is on, and two
++//! switches of voice detection.
++
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Op,
++      Reg,
++   },
++   locate::abi::{
++      Abi,
++      Arg::{
++         Ptr,
++         Scalar,
++      },
++   },
++};
++
++const INPUT_MODE: &[u8] = b"libdiscord.voice.input_mode";
++const LOCAL_VOLUMES: &[u8] = b"local_volumes";
++/// The mode a new install starts in, which only the getter falls back to: 20 ms
++/// of release delay, a threshold of -60 dB, voice activity, both switches on.
++const DEFAULT_MODE: u64 = 0x0101_00C4_0000_0014;
++/// The bit the setter tests to tell whether push to talk was on.
++pub const PUSH_TO_TALK: u64 = 1 << 40;
++/// The largest function that only names the volumes' field to serde.
++const FIELD_HELPER: usize = 64;
++
++/// Where the audio settings keep the muted users' `BTreeSet<u64>`.
++pub const LOCAL_MUTES: usize = 0x20;
++/// And their `BTreeMap<u64, f64>` of volumes in percent.
++pub const VOLUMES: usize = 0x38;
++/// A `BTreeMap<u64, f64>` leaf's length, and the edges only inner nodes have.
++pub const MAP_LEN: usize = 0xBA;
++pub const MAP_EDGES: usize = 0xC0;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct VoiceSettings {
++   /// `fn(client: &Client) -> u64`
++   pub input_mode:     usize,
++   /// `fn(client: &Client, mode: u64) -> Result<(), Error>`
++   pub set_input_mode: usize,
++   /// `fn(client: &Client, own_user: u64) -> AudioSettings`
++   pub audio:          usize,
++   /// `drop_in_place::<AudioSettings>`
++   pub drop_audio:     usize,
++   /// `fn(client: &Client, own_user: u64, change: &Change) -> Result<_, Error>`
++   pub change_user:    usize,
++}
++
++pub fn voice_settings(ix: &Index<'_>) -> Found<VoiceSettings> {
++   let named = ix.literal(INPUT_MODE);
++   let loads = |func: &Func<'_>, want: u64| {
++      func
++         .steps()
++         .iter()
++         .any(|step| matches!(step.op, Op::Imm { value, .. } if value == want))
++   };
++   let input_mode = named
++      .iter()
++      .filter(|func| loads(func, DEFAULT_MODE))
++      .map(|func| func.start)
++      .collect::<Vec<_>>();
++   let &[input_mode] = input_mode.as_slice() else {
++      return Err(format!("{} input mode getters", input_mode.len()));
++   };
++   let set_input_mode = named
++      .filter(|func| func.start != input_mode && loads(func, PUSH_TO_TALK))
++      .one("the input mode setter")?
++      .start;
++
++   let helper = ix
++      .literal(LOCAL_VOLUMES)
++      .filter(|func| func.end - func.start <= FIELD_HELPER)
++      .one("the local volumes field")?;
++   let saves = helper
++      .callers()
++      .one("the audio settings serializer")?
++      .callers();
++   let changes = saves
++      .callers()
++      .iter()
++      .filter_map(|func| user_change(ix, func))
++      .collect::<Vec<_>>();
++   let &[(change_user, audio, drop_audio)] = changes.as_slice() else {
++      return Err(format!("{} functions change one user's voice", changes.len()));
++   };
++
++   let found = VoiceSettings {
++      input_mode,
++      set_input_mode,
++      audio,
++      drop_audio,
++      change_user,
++   };
++   Abi::plain(&[Ptr]).check(ix, "input mode", input_mode)?;
++   Abi::sret(&[Ptr, Scalar]).check(ix, "set input mode", set_input_mode)?;
++   Abi::sret(&[Ptr, Scalar]).check(ix, "audio settings", audio)?;
++   Abi::plain(&[Ptr]).check(ix, "audio settings drop", drop_audio)?;
++   Abi::sret(&[Ptr, Scalar, Ptr]).check(ix, "user voice change", change_user)?;
++   Ok(found)
++}
++
++/// Whether `func` reads the audio settings, changes one user's mute and volume
++/// and saves them: the function, the read, and what frees the settings when it
++/// unwinds. Holds only while both collections sit where the runtime reads them.
++fn user_change(ix: &Index<'_>, func: &Func<'_>) -> Option<(usize, usize, usize)> {
++   let steps = func.steps();
++   let (sp, arg) = (ix.isa.sp(), ix.isa.arg(0)?);
++   let on_stack = |op: Op, reg: Option<Reg>| {
++      match op {
++         Op::Offset { reg: to, base, offset } if base == sp && reg.is_none_or(|reg| reg == to) => {
++            Some(offset)
++         },
++         _ => None,
++      }
++   };
++   let calls = steps
++      .windows(2)
++      .filter_map(|pair| {
++         let Op::Call(callee) = pair[1].op else {
++            return None;
++         };
++         Some((on_stack(pair[0].op, Some(arg))?, callee))
++      })
++      .collect::<Vec<_>>();
++   let &(slot, audio) = calls.first()?;
++   let own = calls
++      .iter()
++      .filter(|(at, _)| *at == slot)
++      .map(|&(_, callee)| callee)
++      .collect::<Vec<_>>();
++   let &[_, drop_audio] = own.as_slice() else {
++      return None;
++   };
++   let takes = |field: usize| {
++      steps
++         .iter()
++         .any(|step| on_stack(step.op, None) == Some(slot + field.cast_signed()))
++   };
++   // The mute is an `Option<bool>` and the volume an `Option<f64>`, and a
++   // volume of 100 leaves the map, which the function walks to remove it.
++   let mute = steps
++      .iter()
++      .any(|step| matches!(step.op, Op::Cmp { value: 2, .. }));
++   let volume = steps
++      .iter()
++      .any(|step| matches!(step.op, Op::CmpMem { offset: 0, size: 4, value: 1, .. }));
++   let walks = steps.iter().any(|step| {
++      matches!(step.op, Op::Load { offset, size: 2, .. } if offset == MAP_LEN.cast_signed())
++   }) && steps.iter().any(|step| {
++      matches!(step.op, Op::LoadIndexed { offset, size: 8, .. } if offset == MAP_EDGES.cast_signed())
++   });
++   (takes(LOCAL_MUTES) && takes(VOLUMES) && mute && volume && walks)
++      .then_some((func.start, audio, drop_audio))
++}
++
++/// `fn(rpc: &Server, channel: u64, user: u64, speaking: bool)`, which tells
++/// Discord's RPC clients that someone in the call started or stopped speaking.
++/// It is called for everyone in the call, subscribed to or not.
++pub fn speaking(ix: &Index<'_>) -> Found<usize> {
++   let names = |name: &[u8]| {
++      ix.funcs(
++         ix.text(name)
++            .into_iter()
++            .flat_map(|at| ix.loads_of(at..at + 1))
++            .map(|(site, _)| site),
++      )
++   };
++   let func = names(b"SPEAKING_START")
++      .and(&names(b"SPEAKING_STOP"))
++      .one("the RPC speaking event")?;
++   Abi::plain(&[Ptr, Scalar, Scalar, Scalar]).check(ix, "speaking event", func.start)?;
++   Ok(func.start)
++}
+-- 
+2.98.0
+
