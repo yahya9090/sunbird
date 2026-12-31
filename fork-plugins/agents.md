@@ -56,4 +56,5 @@ only stores state: Quickshell shows its controls.
 - An element picker easier than DevTools' Elements tab.
 - VolumeBooster above 200%, FileUpload (#995), LimitlessScreenshare,
   ExpressionManager. MusicRichPresence is skipped on purpose.
-- Memory use (700-850 MB): not measured per component yet.
+- Memory: of 970 MB resident, 440 MB was Discord's executable, which the locators page in (`trim.rs`
+  hands it back), 290 MB is private and 30 MB the mapped cache. The private part is not broken down yet.

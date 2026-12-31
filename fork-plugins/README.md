@@ -23,6 +23,7 @@ Copy any file into `~/.local/share/discord-phoenix/sunbird/plugins/` or install 
 - `0007-runtime-desktop-add-isolated-iiDiscordVoice-Unix-soc.patch` — Linux Unix-socket bridge for Quickshell/II (`$XDG_RUNTIME_DIR/ii-discord-voice-vencord.sock`)
 - `0008` to `0013` — AlwaysTrust, read-all icon, the live iiDiscordVoice bridge, slider locator
 - `0014` — real push to talk, per-user volume and speaking in the bridge
+- `0015` — pages of Discord's executable are handed back to the system a minute after start
 
 ## Patches for sunbird-tools/plugins (`fork-plugins/plugins-repo/*.patch`)
 - `0001-mention-avatars-linux.patch` — Linux x86_64 port. Its native library is an asset of the
