@@ -933,8 +933,21 @@ fn flush(
 /// The plugin engine a gateway hook belongs to.
 #[derive(Clone, Copy, Debug)]
 pub enum Owner {
-   Js   = 1,
-   Wasm = 2,
+   Js     = 1,
+   Wasm   = 2,
+   Native = 4,
+}
+
+static NATIVE_TAP: OnceLock<fn(&str, &str)> = OnceLock::new();
+
+/// Registers a single native observer callback for the named gateway events.
+pub fn set_native_tap(tap: fn(&str, &str), events: &[&str]) {
+   let _ = NATIVE_TAP.set(tap);
+   for name in events {
+      if let Some(id) = event(name) {
+         install(id, Owner::Native);
+      }
+   }
 }
 
 impl Owner {
@@ -1041,6 +1054,11 @@ fn after_all(
    }
    if Owner::Wasm.among(owners) {
       guarded(|| crate::wasm::imports::after(id, name, data, parsed));
+   }
+   if Owner::Native.among(owners)
+      && let Some(tap) = NATIVE_TAP.get()
+   {
+      tap(name, data);
    }
 }
 
