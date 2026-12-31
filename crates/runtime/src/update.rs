@@ -383,6 +383,19 @@ pub(crate) struct Site {
    discord_loaders: BTreeMap<String, DiscordLoader>,
 }
 
+/// The `version.json` of a fork release, which lists its loader alone.
+#[derive(serde::Deserialize)]
+struct ForkRelease {
+   loader:      String,
+   loader_crcs: BTreeMap<String, u32>,
+}
+
+impl ForkRelease {
+   fn parse(body: &[u8]) -> Result<Self, String> {
+      serde_json::from_slice(body).map_err(|err| format!("version.json: {err}"))
+   }
+}
+
 /// The loader the site keeps for a Discord build the newest one dropped.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct DiscordLoader {
@@ -397,13 +410,31 @@ pub struct DiscordLoader {
 
 impl Site {
    pub(crate) fn fetch() -> Result<Self, String> {
-      let body = crate::fetch::get(&format!("{FORK_RELEASES}version.json"))
-         .or_else(|_| crate::fetch::get(&format!("{}version.json", assets())))
-         .map_err(|err| err.to_string())?;
+      let body =
+         crate::fetch::get(&format!("{}version.json", assets())).map_err(|err| err.to_string())?;
       let mut site: Self =
          serde_json::from_slice(&body).map_err(|err| format!("version.json: {err}"))?;
+      site.take_fork_loader(
+         crate::fetch::get(&format!("{FORK_RELEASES}version.json"))
+            .map_err(|err| err.to_string())
+            .and_then(|body| ForkRelease::parse(&body)),
+      );
       site.registry = crate::plugin_registry::fetch();
       Ok(site)
+   }
+
+   /// Lists the fork's loader in place of the site's, which would undo the
+   /// fork. Without a readable fork release no loader is offered.
+   fn take_fork_loader(&mut self, release: Result<ForkRelease, String>) {
+      let release = release.unwrap_or_else(|err| {
+         log::warn!("fork release: {err}");
+         ForkRelease {
+            loader:      VERSION.to_owned(),
+            loader_crcs: BTreeMap::new(),
+         }
+      });
+      self.loader = release.loader;
+      self.loader_crcs = release.loader_crcs;
    }
 
    /// The CRC-32 of the site's copy of plugin `name` when it should replace
@@ -980,7 +1011,7 @@ pub fn download_verified(asset: &str, magic: &[u8], expected_crc: u32) -> Result
 
 /// [`download_verified`] from the latest GitHub release instead of the site.
 pub fn download_released(asset: &str, magic: &[u8], expected_crc: u32) -> Result<Vec<u8>, String> {
-   let bytes = crate::fetch::get(&format!("{FORK_RELEASES}{asset}"))
+   let bytes = crate::fetch::get(&format!("{RELEASES}{asset}"))
       .map_err(|err| format!("download {asset}: {err}"))?;
    verify_asset(asset, magic, expected_crc, &bytes)?;
    Ok(bytes)
@@ -1016,7 +1047,8 @@ pub fn download_loader(
    version: &str,
    update: &Update,
 ) -> Result<Vec<u8>, String> {
-   let bytes = fetch_asset(asset)?;
+   let bytes = crate::fetch::get(&format!("{FORK_RELEASES}{asset}"))
+      .map_err(|err| format!("download {asset}: {err}"))?;
    if !bytes.starts_with(magic) {
       return Err(format!("the downloaded {asset} is not a loader binary"));
    }
@@ -1782,6 +1814,26 @@ mod tests {
       assert!(!plugins.exists());
       assert!(stage.join("good.js").exists());
       fs::remove_dir_all(home).unwrap();
+   }
+
+   #[test]
+   fn lists_the_forks_loader_with_the_sites_plugins() {
+      let site = || {
+         serde_json::from_str::<Site>(
+            r#"{"loader": "9999", "loader_crcs": {"a": 1, "b": 2}, "plugins": {"x": 3}}"#,
+         )
+         .unwrap()
+      };
+      let mut forked = site();
+      forked.take_fork_loader(ForkRelease::parse(br#"{"loader": "5", "loader_crcs": {"a": 7}}"#));
+      assert_eq!(forked.loader, "5");
+      assert_eq!(forked.loader_crcs, BTreeMap::from([("a".to_owned(), 7)]));
+      assert_eq!(forked.plugins["x"], 3);
+
+      let mut alone = site();
+      alone.take_fork_loader(ForkRelease::parse(b"not json"));
+      assert_eq!(alone.loader, VERSION);
+      assert!(alone.loader_crcs.is_empty());
    }
 
    #[test]
