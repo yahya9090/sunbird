@@ -1,0 +1,874 @@
+From 544eee59dfe0d59ad6f0674c8be785286e348c81 Mon Sep 17 00:00:00 2001
+From: yahya9090 <yahya9090@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 21:47:57 +0300
+Subject: [PATCH] runtime-desktop: let a theme shape sliders, and keep less
+ memory
+
+--slider-track-size sets how thick every slider's track is, and ::thumb styles
+a slider's round handle, its size too, so a theme can draw Material 3's thick
+track with a thin upright handle. The track's size is a constant of the code
+that builds sliders, which reads another one while the theme is on.
+
+A muted button of a call takes togglebutton-critical-*-selected instead of
+*-voice-muted, which also colors the small marks beside whoever is muted.
+
+glibc opens at most eight heaps and maps what is over 1 MB on its own, so what
+Discord frees goes back to the system. The heaps are trimmed every two minutes,
+and Discord's code is paged out once its window has been idle for six.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ crates/loader/src/lib.rs                      | 20 ++++
+ .../runtime-desktop/src/call_button_colors.rs |  9 +-
+ crates/runtime-desktop/src/elements/mod.rs    | 15 ++-
+ crates/runtime-desktop/src/elements/paint.rs  | 99 +++++++++++++++++--
+ crates/runtime-desktop/src/lib.rs             |  4 +
+ crates/runtime-desktop/src/located.rs         |  7 ++
+ crates/runtime-desktop/src/mana_theme.rs      | 13 +++
+ crates/runtime-desktop/src/slider_track.rs    | 59 +++++++++++
+ crates/runtime-desktop/src/trim.rs            | 48 ++++++++-
+ crates/sigs/src/locate.rs                     | 18 ++++
+ crates/sigs/src/locate/slider_track.rs        | 88 +++++++++++++++++
+ crates/themes/src/aliases.rs                  |  2 +-
+ crates/themes/src/elements/props.rs           |  4 +
+ crates/themes/src/elements/selector.rs        | 14 ++-
+ crates/themes/src/spec.rs                     | 28 +++++-
+ docs/element-rules.md                         |  9 +-
+ 16 files changed, 412 insertions(+), 25 deletions(-)
+ create mode 100644 crates/runtime-desktop/src/slider_track.rs
+ create mode 100644 crates/sigs/src/locate/slider_track.rs
+
+diff --git a/crates/loader/src/lib.rs b/crates/loader/src/lib.rs
+index 920f6738..69a97b8f 100644
+--- a/crates/loader/src/lib.rs
++++ b/crates/loader/src/lib.rs
+@@ -89,6 +89,7 @@ pub unsafe extern "system" fn DllMain(
+ extern "C" fn init() {
+    #[cfg(target_os = "linux")]
+    if linux::claim() {
++      linux::bound_heaps();
+       desktop();
+    }
+    #[cfg(target_os = "macos")]
+@@ -613,6 +614,25 @@ mod linux {
+       client
+    }
+ 
++   /// Has glibc keep less of what Discord frees. It opens a heap for nearly
++   /// each of Discord's hundred threads, up to eight for every core, and
++   /// after freeing a large buffer it takes the next ones from those heaps,
++   /// where a small block behind one keeps it from going back.
++   pub fn bound_heaps() {
++      /// Fewer make threads wait for each other's heap.
++      #[cfg(target_env = "gnu")]
++      const HEAPS: i32 = 8;
++      /// What is larger is mapped on its own, and unmapped when freed.
++      #[cfg(target_env = "gnu")]
++      const MAPPED: i32 = 1 << 20;
++      #[cfg(target_env = "gnu")]
++      // SAFETY: takes the main heap's lock and sets its limits.
++      unsafe {
++         libc::mallopt(libc::M_ARENA_MAX, HEAPS);
++         libc::mallopt(libc::M_MMAP_THRESHOLD, MAPPED);
++      }
++   }
++
+    /// Sets `TZ` from `/etc/localtime`'s resolved path. Discord's clock names
+    /// the zone from the link's own target, which sandboxes like appimage-run
+    /// point at `/.host-etc/localtime`, so it fell back to UTC.
+diff --git a/crates/runtime-desktop/src/call_button_colors.rs b/crates/runtime-desktop/src/call_button_colors.rs
+index 79b86bac..66608cbb 100644
+--- a/crates/runtime-desktop/src/call_button_colors.rs
++++ b/crates/runtime-desktop/src/call_button_colors.rs
+@@ -3,7 +3,8 @@
+ //! the others', white over whatever is behind them. While a theme is on, each
+ //! kind takes the tokens it stands for here: `control-overlay-secondary-*` for
+ //! a button at rest, `control-overlay-primary-*` for one that is on and
+-//! `*-voice-muted` for a muted one.
++//! `togglebutton-critical-*-selected` for a muted one, since `*-voice-muted` also
++//! colors the small marks beside whoever is muted, on any surface.
+ 
+ use std::sync::{
+    OnceLock,
+@@ -22,9 +23,9 @@ const TOKENS: [&str; 9] = [
+    "control-overlay-primary-background-default",
+    "control-overlay-primary-icon-default",
+    "control-overlay-primary-background-hover",
+-   "background-voice-muted",
+-   "icon-voice-muted",
+-   "control-critical-secondary-background-hover",
++   "togglebutton-critical-background-selected",
++   "togglebutton-critical-icon-selected",
++   "togglebutton-critical-background-selected-hover",
+ ];
+ /// `#FFFFFF1A`, the neutral kind's fill.
+ const NEUTRAL: u32 = 0xFFFF_FF1A;
+diff --git a/crates/runtime-desktop/src/elements/mod.rs b/crates/runtime-desktop/src/elements/mod.rs
+index 7049e075..527a2eb2 100644
+--- a/crates/runtime-desktop/src/elements/mod.rs
++++ b/crates/runtime-desktop/src/elements/mod.rs
+@@ -543,7 +543,9 @@ fn hooks(sheet: Option<&Sheet>) -> [(&'static Hook, bool); 7] {
+       // Header icons and the message box measure their bounds here.
+       (
+          quad,
+-         ending(Target::Box) || lens || row || measure_icons() || measure_composer() || voicing(),
++         ending(Target::Box)
++            || ending(Target::Thumb)
++            || lens || row || measure_icons() || measure_composer() || voicing(),
+       ),
+    ]
+ }
+@@ -580,8 +582,15 @@ fn sync(sheet: Option<&Sheet>) {
+ /// only the layout request reads.
+ fn paints_px(sheet: &Sheet) -> bool {
+    sheet.rules.iter().any(|rule| {
+-      matches!(rule.target(), Target::Box | Target::Icon | Target::Image)
+-         && rule.props.iter().any(|prop| matches!(prop, Prop::Edge(_, _, Len::Px(_))))
++      matches!(
++         rule.target(),
++         Target::Box | Target::Thumb | Target::Icon | Target::Image
++      ) && rule.props.iter().any(|prop| {
++         matches!(
++            prop,
++            Prop::Edge(_, _, Len::Px(_)) | Prop::Size(_, _, Len::Px(_))
++         )
++      })
+    })
+ }
+ 
+diff --git a/crates/runtime-desktop/src/elements/paint.rs b/crates/runtime-desktop/src/elements/paint.rs
+index b2807697..6ff8a978 100644
+--- a/crates/runtime-desktop/src/elements/paint.rs
++++ b/crates/runtime-desktop/src/elements/paint.rs
+@@ -24,9 +24,11 @@ use phoenix_sigs::{
+ use phoenix_themes::elements::{
+    Sheet,
+    props::{
++      Axis,
+       Edges,
+       Len,
+       Prop,
++      Sizes,
+    },
+    selector::{
+       Level,
+@@ -58,7 +60,13 @@ const GLYPH: usize = 0;
+ pub const IMAGE: usize = 1;
+ const SVG: usize = 2;
+ pub const QUAD: usize = 3;
+-const ENDINGS: [Target; 4] = [Target::Text, Target::Image, Target::Icon, Target::Box];
++/// Where the rules for a slider's handle are matched, which the quad hook paints.
++const THUMB: usize = 4;
++const ENDINGS: [Target; 5] =
++   [Target::Text, Target::Image, Target::Icon, Target::Box, Target::Thumb];
++/// How wide a slider's handle is at 100% zoom, at rest and under the pointer
++/// and between them.
++const THUMB_PX: std::ops::RangeInclusive<f32> = 15.0..=21.0;
+ 
+ pub static HOOKS: [Hook; 4] = [
+    hook!("paint glyph", painted::<GLYPH>),
+@@ -80,7 +88,7 @@ thread_local! {
+    /// The rules each hook matched for the names on the last ID stack it saw.
+    /// The glyphs of one run of text come one after another under the same
+    /// stack.
+-   static MEMO: RefCell<[Memo; 4]> = RefCell::new(Default::default());
++   static MEMO: RefCell<[Memo; ENDINGS.len()]> = RefCell::new(Default::default());
+ }
+ 
+ #[derive(Default)]
+@@ -185,7 +193,10 @@ unsafe fn repaint(kind: usize, x: &mut [usize; INTS]) {
+       // SAFETY: the caller's arguments of `paint_image`.
+       unsafe { super::gray::paint(stack, x) };
+    }
+-   let wanted = |sheet: &Sheet| sheet.index.any_ending_in(ENDINGS[kind]);
++   let wanted = |sheet: &Sheet| {
++      sheet.index.any_ending_in(ENDINGS[kind])
++         || kind == QUAD && sheet.index.any_ending_in(Target::Thumb)
++   };
+    let (Some(sheet), Some(found)) = (sheet(wanted), FOUND.get()) else {
+       return;
+    };
+@@ -195,29 +206,48 @@ unsafe fn repaint(kind: usize, x: &mut [usize; INTS]) {
+    };
+    let subject = found.paints.subject[kind];
+    let _ = MEMO.try_with(|memo| {
+-      let mut memo = memo.borrow_mut();
+-      let memo = &mut memo[kind];
+-      matched(memo, &sheet, sheet.generation, kind, stack);
+-      let props = memo.rules.iter().flat_map(|&rule| sheet.rules[rule as usize].props.iter());
+-      if memo.rules.is_empty() || x[subject] == 0 {
++      let mut memos = memo.borrow_mut();
++      if x[subject] == 0 {
+          return;
+       }
++      matched(&mut memos[kind], &sheet, sheet.generation, kind, stack);
++      let props = |memo: &Memo| {
++         let rules = memo.rules.clone();
++         rules.into_iter().flat_map(|rule| sheet.rules[rule as usize].props.iter())
++      };
+       if kind == QUAD {
+          // SAFETY: `paint_quad`'s `&PaintQuad`, of the shape `paints` read.
+          let host = unsafe { Quad::read(x[subject] as *const u8, &found.paints.shape) };
++         let thumb = sheet.index.any_ending_in(Target::Thumb) && host.thumb();
++         if thumb {
++            matched(&mut memos[THUMB], &sheet, sheet.generation, THUMB, stack);
++         }
++         let thumb = thumb && !memos[THUMB].rules.is_empty();
++         if memos[QUAD].rules.is_empty() && !thumb {
++            return;
++         }
+          let mut quad = host;
+-         for prop in props {
++         for prop in props(&memos[QUAD]) {
+             restyle(&mut quad, &host, prop);
+          }
++         if thumb {
++            for prop in props(&memos[THUMB]) {
++               reshape(&mut quad, &host, prop);
++            }
++         }
+          x[subject] = QUAD_COPY.with(|cell| {
+             cell.set(quad.bytes);
+             cell.as_ptr() as usize
+          });
+          return;
+       }
++      let memo = &memos[kind];
++      if memo.rules.is_empty() {
++         return;
++      }
+       // SAFETY: the color or corner radii the function reads, four floats.
+       let mut floats = unsafe { (x[subject] as *const Floats).read_unaligned() };
+-      for prop in props {
++      for prop in props(memo) {
+          match prop {
+             Prop::TextColor(color) => floats = color_to_hsla(*color, None),
+             Prop::Edge(Edges::Radius, corner, len) => set(&mut floats, *corner, px(*len)),
+@@ -410,6 +440,19 @@ impl Quad {
+    fn bordered(&self) -> bool {
+       self.get(self.shape.border_widths).iter().any(|&width| width > 0.0)
+    }
++
++   /// Whether it is a filled circle the size of a slider's handle.
++   fn thumb(&self) -> bool {
++      let [_, _, width, height] = self.get(self.shape.bounds);
++      let zoom = at_zoom(1.0);
++      self.filled()
++         && (width - height).abs() < 0.5
++         && THUMB_PX.contains(&(width / zoom))
++         && self
++            .get(self.shape.corner_radii)
++            .iter()
++            .all(|&radius| radius >= width / 2.0 - 1.0)
++   }
+ }
+ 
+ /// Sets a part of `quad` whether it has it or not.
+@@ -458,6 +501,28 @@ fn restyle(quad: &mut Quad, host: &Quad, prop: &Prop) {
+    }
+ }
+ 
++/// One `::thumb` declaration on a slider's handle: as [`restyle`], but it can
++/// get a border, and its width and height change around its middle.
++fn reshape(quad: &mut Quad, host: &Quad, prop: &Prop) {
++   match prop {
++      Prop::Size(Sizes::Size, axis, len) => {
++         let Some(px) = px(*len) else {
++            return;
++         };
++         let mut bounds = quad.get(quad.shape.bounds);
++         let side = match axis {
++            Axis::Width => 0,
++            Axis::Height => 1,
++         };
++         bounds[side] += (bounds[side + 2] - px) / 2.0;
++         bounds[side + 2] = px;
++         quad.set(quad.shape.bounds, bounds);
++      },
++      Prop::BorderColor(_) | Prop::Edge(Edges::BorderWidth, ..) => put(quad, prop),
++      _ => restyle(quad, host, prop),
++   }
++}
++
+ #[cfg(test)]
+ mod tests {
+    use phoenix_themes::{
+@@ -497,6 +562,20 @@ mod tests {
+       quad
+    }
+ 
++   #[test]
++   fn a_round_handle_is_reshaped_around_its_middle() {
++      let mut host = quad([0.0, 0.0, 1.0, 1.0], [0.0; 4]);
++      host.set(host.shape.bounds, [100.0, 50.0, 16.0, 16.0]);
++      assert!(host.thumb());
++      let mut handle = host;
++      for (axis, px) in [(Axis::Width, 4.0), (Axis::Height, 28.0)] {
++         reshape(&mut handle, &host, &Prop::Size(Sizes::Size, axis, Len::Px(px)));
++      }
++      assert_eq!(handle.get(handle.shape.bounds), [106.0, 44.0, 4.0, 28.0]);
++      host.set(host.shape.bounds, [100.0, 50.0, 300.0, 16.0]);
++      assert!(!host.thumb(), "a track");
++   }
++
+    #[test]
+    fn a_box_changes_only_the_part_it_has() {
+       let white = Prop::Background(Color::rgb(255, 255, 255));
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 7943278b..6934353d 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -70,6 +70,8 @@ mod media_actions {
+ mod fetch;
+ #[cfg(all(target_os = "linux", x86_desktop))]
+ mod fixed_colors;
++#[cfg(all(target_os = "linux", x86_desktop))]
++mod slider_track;
+ mod floating_panels;
+ mod folder_column;
+ mod folder_icons;
+@@ -760,6 +762,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+    feature("call_button_colors", || call_button_colors::install(&image, &ix));
+    #[cfg(all(target_os = "linux", x86_desktop))]
+    feature("fixed_colors", || fixed_colors::install(&image, &ix));
++   #[cfg(all(target_os = "linux", x86_desktop))]
++   feature("slider_track", || slider_track::install(&ix));
+    feature("gpui_theme", || gpui_theme::install(&image, &ix));
+    feature("element_rules", || elements::install(&image, &ix));
+    feature("window_frames", || frames::install(&ix));
+diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
+index f351d7f8..406e6eb8 100644
+--- a/crates/runtime-desktop/src/located.rs
++++ b/crates/runtime-desktop/src/located.rs
+@@ -415,6 +415,11 @@ pub static FIXED_COLOR: Locator<locate::fixed_color::FixedColor> =
+       locate::fixed_color::fixed_color(ix)
+    });
+ #[cfg(all(target_os = "linux", x86_desktop))]
++pub static SLIDER_TRACK: Locator<Vec<locate::slider_track::TrackLoad>> =
++   Locator::new("slider_track::slider_track", |ix| {
++      locate::slider_track::slider_track(ix)
++   });
++#[cfg(all(target_os = "linux", x86_desktop))]
+ pub static CALL_BUTTON: Locator<locate::fixed_color::CallButton> =
+    Locator::new("fixed_color::call_button", |ix| {
+       locate::fixed_color::call_button(ix)
+@@ -685,6 +690,8 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+       #[cfg(all(target_os = "linux", x86_desktop))]
+       &FIXED_COLOR,
+       #[cfg(all(target_os = "linux", x86_desktop))]
++      &SLIDER_TRACK,
++      #[cfg(all(target_os = "linux", x86_desktop))]
+       &CALL_BUTTON,
+       #[cfg(all(windows, x86_desktop))]
+       &GO_LIVE_CONTROLS,
+diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
+index 30b2f92d..f6ca67d5 100644
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -1053,6 +1053,17 @@ pub fn reload_active() -> Result<Option<bool>, String> {
+    showing.show().map(Some)
+ }
+ 
++/// On the UI thread only.
++fn sync_slider_track(state: &ThemeState) {
++   #[cfg(all(target_os = "linux", x86_desktop))]
++   if let Some(base) = &state.base {
++      let spec = state.active_spec.as_ref();
++      crate::slider_track::set(spec.and_then(|spec| spec.for_mode(base.base_mode).slider_track));
++   }
++   #[cfg(not(all(target_os = "linux", x86_desktop)))]
++   let _ = state;
++}
++
+ fn sync_radius_scale(scale: Option<f32>) -> u32 {
+    let bits = scale
+       .filter(|s| s.is_finite())
+@@ -1488,6 +1499,7 @@ fn flush_pending_inner(hooks: &Hooks, app: *mut c_void) {
+    let built = {
+       let mut state = STATE.lock().unwrap_or_else(PoisonError::into_inner);
+       state.applied += 1;
++      sync_slider_track(&state);
+       let Some(base) = &state.base else {
+          return;
+       };
+@@ -1880,6 +1892,7 @@ fn handle_set_global(hooks: &Hooks, app: *mut c_void, incoming: *mut u8, consume
+       };
+ 
+       state.applied += 1;
++      sync_slider_track(&state);
+       let base = state.base.as_ref().expect("just inserted or preserved");
+       let base_mode = base.base_mode;
+       let base_raw = base.raw.clone();
+diff --git a/crates/runtime-desktop/src/slider_track.rs b/crates/runtime-desktop/src/slider_track.rs
+new file mode 100644
+index 00000000..122e1373
+--- /dev/null
++++ b/crates/runtime-desktop/src/slider_track.rs
+@@ -0,0 +1,59 @@
++//! How thick a slider's track is, for a theme's `--slider-track-size`. The
++//! sizes are constants of the code that builds a slider, which every other
++//! size of it follows, so the code reads another constant instead.
++
++use std::sync::{
++   Mutex,
++   OnceLock,
++   PoisonError,
++};
++
++use phoenix_sigs::locate::slider_track::{
++   TrackLoad,
++   constant_of,
++};
++
++static LOADS: OnceLock<Vec<TrackLoad>> = OnceLock::new();
++/// What the tracks have now, `None` for Discord's own.
++static SHOWN: Mutex<Option<f32>> = Mutex::new(None);
++
++pub fn install(ix: &crate::located::LazyIndex<'_>) {
++   match crate::located::SLIDER_TRACK.get(ix) {
++      Ok(loads) => {
++         let _ = LOADS.set(loads);
++      },
++      Err(err) => log::warn!("slider track: {err}, --slider-track-size does nothing"),
++   }
++}
++
++/// Makes every track `px` thick at 100% zoom, or as Discord has it for `None`.
++/// On the UI thread, which is the one that builds sliders.
++pub fn set(px: Option<f32>) {
++   let mut shown = SHOWN.lock().unwrap_or_else(PoisonError::into_inner);
++   if *shown == px {
++      return;
++   }
++   let (Some(loads), Some(state)) = (LOADS.get(), phoenix_runtime::state()) else {
++      return;
++   };
++   *shown = px;
++   for load in loads {
++      let to = match px {
++         Some(px) => constant_of(&state.image, load.constant, px),
++         None => Some(load.constant),
++      };
++      let distance = to.and_then(|to| {
++         i32::try_from(to.wrapping_sub(load.field + 4).cast_signed()).ok()
++      });
++      let Some(distance) = distance else {
++         log::warn!("slider track: no constant of {px:?} px");
++         return;
++      };
++      // SAFETY: the displacement of a load the locator decoded, which only
++      // this thread runs.
++      if let Err(err) = unsafe { state.image.write_code(load.field, &distance.to_le_bytes()) } {
++         log::warn!("slider track: {err}");
++         return;
++      }
++   }
++}
+diff --git a/crates/runtime-desktop/src/trim.rs b/crates/runtime-desktop/src/trim.rs
+index 370df853..4ae78f47 100644
+--- a/crates/runtime-desktop/src/trim.rs
++++ b/crates/runtime-desktop/src/trim.rs
+@@ -9,6 +9,10 @@
+ //! glibc keeps what a program frees, in a heap for every few threads. Compiling
+ //! plugins and indexing the executable free a lot of it at once, and so does
+ //! Discord with every large server, so the heaps are trimmed from then on.
++//!
++//! Discord's own code goes too whenever nobody uses the window: what the last
++//! hour's clicks read is most of what it keeps, and the next ones read back
++//! only what they need.
+ 
+ use std::{
+    ffi::OsStr,
+@@ -25,9 +29,14 @@ use std::{
+ /// read the executable again.
+ const AFTER: Duration = Duration::from_secs(60);
+ /// By then the account is loaded, and what drawing it for the first time read
+-/// goes too. Not again later: Discord would only wait for its own code.
++/// goes too. From then on only while Discord is idle, or it would wait for its
++/// own code.
+ const AGAIN: Duration = Duration::from_secs(4 * 60);
+-const HEAPS_EVERY: Duration = Duration::from_secs(10 * 60);
++const HEAPS_EVERY: Duration = Duration::from_secs(2 * 60);
++/// How many of those in a row the window's thread has to be idle for.
++const IDLE_FOR: u32 = 3;
++/// How much of a core that thread takes at most while nobody uses the window.
++const IDLE_SHARE: f64 = 0.05;
+ /// The files read whole, besides the executable: the audio library, for
+ /// `voice_boost`, and Sunbird, whose bundled plugins are compiled once.
+ const LIBRARIES: [&str; 2] = ["libdiscord_media_core.so", "libphoenix.so"];
+@@ -49,13 +58,43 @@ pub fn start() {
+                before >> 20,
+             );
+          }
++         let mut idle = 0;
++         let mut used = window_time();
+          loop {
+             thread::sleep(HEAPS_EVERY);
+             trim_heaps();
++            let now = window_time();
++            let busy = match (used, now) {
++               (Some(used), Some(now)) => {
++                  now.saturating_sub(used).as_secs_f64() > IDLE_SHARE * HEAPS_EVERY.as_secs_f64()
++               },
++               _ => true,
++            };
++            used = now;
++            idle = if busy { 0 } else { idle + 1 };
++            // Once for each time it falls idle.
++            if idle == IDLE_FOR
++               && let Ok(exe) = std::env::current_exe()
++            {
++               let before = resident();
++               trim(&exe);
++               log::info!(
++                  "trim: idle, {} MB resident, {} MB before",
++                  resident() >> 20,
++                  before >> 20,
++               );
++            }
+          }
+       });
+ }
+ 
++/// How long the thread of Discord's windows, the process's first, has run.
++fn window_time() -> Option<Duration> {
++   let process = std::process::id();
++   let stat = std::fs::read_to_string(format!("/proc/self/task/{process}/schedstat")).ok()?;
++   Some(Duration::from_nanos(stat.split_ascii_whitespace().next()?.parse().ok()?))
++}
++
+ /// Returns the free pages of every heap to the system.
+ fn trim_heaps() {
+    #[cfg(target_env = "gnu")]
+@@ -124,6 +163,11 @@ fn resident() -> usize {
+       .map_or(0, |pages| pages << 12)
+ }
+ 
++#[test]
++fn the_window_threads_time_is_known() {
++   assert!(window_time().is_some_and(|time| time > Duration::ZERO));
++}
++
+ #[test]
+ fn a_trimmed_file_reads_the_same() {
+    let exe = std::env::current_exe().unwrap();
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 0700447e..475dbf1e 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -159,6 +159,8 @@ pub mod voice_settings;
+ #[cfg(desktop_locators)]
+ pub mod fixed_color;
+ #[cfg(desktop_locators)]
++pub mod slider_track;
++#[cfg(desktop_locators)]
+ pub mod titlebar;
+ #[cfg(desktop_locators)]
+ pub mod tokio;
+@@ -1015,6 +1017,22 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "slider track",
++      families: DESKTOP,
++      run:      |ix| {
++         use phoenix_hook::image::Format;
++         if redraw_desktop(ix) && ix.image.format == Format::Elf {
++            let loads = slider_track::slider_track(ix)?;
++            let constant = slider_track::constant_of(ix.image, loads[0].constant, 14.0)
++               .ok_or("no other size near a slider's")?;
++            Ok(format!("{loads:x?}, 14 px at {constant:#x}"))
++         } else {
++            Ok("unsupported desktop target".to_owned())
++         }
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "call button",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/slider_track.rs b/crates/sigs/src/locate/slider_track.rs
+new file mode 100644
+index 00000000..7309ced6
+--- /dev/null
++++ b/crates/sigs/src/locate/slider_track.rs
+@@ -0,0 +1,88 @@
++//! How thick Discord's sliders draw their track, on x86-64 Linux: 4 px at
++//! rest and 6 px under the pointer, loaded with the size of the round handle.
++
++use phoenix_hook::pattern::Pattern;
++
++use crate::{
++   Found,
++   index::Index,
++};
++
++/// The track and the handle at rest, and those under the pointer.
++const REST: (f32, f32) = (4.0, 16.0);
++const HOVERED: (f32, f32) = (6.0, 20.0);
++/// How far the second pair is loaded after the first.
++const REACH: usize = 0x60;
++/// How much of the constants around a track's own holds the other sizes.
++const NEAR: usize = 0x2_0000;
++
++/// One `movss xmm0, [rip + constant]` of a track's thickness.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct TrackLoad {
++   /// Where its 32-bit displacement is, which ends the instruction.
++   pub field:    usize,
++   pub constant: usize,
++}
++
++/// Every load of a slider's or a range slider's track.
++pub fn slider_track(ix: &Index<'_>) -> Found<Vec<TrackLoad>> {
++   // movss xmm0, [rip + track]; movss [rsp + a], xmm0; movss xmm0, [rip + handle]
++   const NARROW: Pattern =
++      Pattern::new("F3 0F 10 05 ?? ?? ?? ?? F3 0F 11 44 24 ?? F3 0F 10 05 ?? ?? ?? ??");
++   const WIDE: Pattern = Pattern::new(
++      "F3 0F 10 05 ?? ?? ?? ?? F3 0F 11 84 24 ?? ?? ?? ?? F3 0F 10 05 ?? ?? ?? ??",
++   );
++   let mut loads = [(NARROW, 18), (WIDE, 21)]
++      .into_iter()
++      .flat_map(|(pattern, handle)| {
++         ix.image
++            .scan(pattern)
++            .into_iter()
++            .map(move |at| (at + 4, at + handle))
++      })
++      .filter_map(|(track, handle)| {
++         let load = |field| {
++            let constant = relative(ix, field)?;
++            Some((constant, float(ix, constant)?))
++         };
++         let ((constant, track_px), (_, handle_px)) = (load(track)?, load(handle)?);
++         Some((TrackLoad { field: track, constant }, (track_px, handle_px)))
++      })
++      .filter(|&(_, sizes)| sizes == REST || sizes == HOVERED)
++      .collect::<Vec<_>>();
++   loads.sort_unstable_by_key(|(load, _)| load.field);
++   let tracks = loads
++      .windows(2)
++      .filter(|pair| {
++         pair[0].1 == REST && pair[1].1 == HOVERED && pair[1].0.field - pair[0].0.field < REACH
++      })
++      .flat_map(|pair| [pair[0].0, pair[1].0])
++      .collect::<Vec<_>>();
++   if !matches!(tracks.len(), 2 | 4) {
++      return Err(format!("{} loads of a slider's track", tracks.len()));
++   }
++   Ok(tracks)
++}
++
++/// A constant of `px` near `constant`, for a load to read in its place.
++#[must_use]
++pub fn constant_of(
++   image: &phoenix_hook::image::Image<'_>,
++   constant: usize,
++   px: f32,
++) -> Option<usize> {
++   let start = (constant & !3).checked_sub(NEAR)?;
++   (start..constant + NEAR)
++      .step_by(4)
++      .filter(|&at| image.read(at, 4) == Some(px.to_le_bytes().as_slice()))
++      .min_by_key(|at| at.abs_diff(constant))
++}
++
++fn float(ix: &Index<'_>, at: usize) -> Option<f32> {
++   Some(f32::from_le_bytes(ix.image.read(at, 4)?.try_into().ok()?))
++}
++
++fn relative(ix: &Index<'_>, field: usize) -> Option<usize> {
++   let distance = i32::from_le_bytes(ix.image.read(field, 4)?.try_into().ok()?);
++   field.checked_add(4)?.checked_add_signed(distance as isize)
++}
+diff --git a/crates/themes/src/aliases.rs b/crates/themes/src/aliases.rs
+index 2621972f..84603aec 100644
+--- a/crates/themes/src/aliases.rs
++++ b/crates/themes/src/aliases.rs
+@@ -13,7 +13,7 @@ use crate::{
+ 
+ /// Non-color control variables that must never be passed as Mana color tokens.
+ pub(crate) fn is_control_var(name: &str) -> bool {
+-   name == "--radius-scale"
++   matches!(name, "--radius-scale" | "--slider-track-size")
+ }
+ 
+ /// High-level shorthand aliases that expand to semantic families rather than
+diff --git a/crates/themes/src/elements/props.rs b/crates/themes/src/elements/props.rs
+index cf7b8b4a..6fb421b6 100644
+--- a/crates/themes/src/elements/props.rs
++++ b/crates/themes/src/elements/props.rs
+@@ -463,6 +463,9 @@ pub(crate) const fn accepts(target: Target, block: Block, prop: &Prop) -> bool {
+       (Target::Text | Target::Icon, Block::Set) => matches!(prop, TextColor(_)),
+       (Target::Image, Block::Set) => matches!(prop, Edge(Edges::Radius, ..)),
+       (Target::Box, Block::Set) => rectangle || matches!(prop, BackgroundTint(_)),
++      (Target::Thumb, Block::Set) => {
++         rectangle || matches!(prop, BackgroundTint(_) | Size(Sizes::Size, ..))
++      },
+       (Target::Before | Target::After, Block::Set) => {
+          rectangle
+             || font
+@@ -596,6 +599,7 @@ mod tests {
+          (Target::Icon, "c", ""),
+          (Target::Image, "r", ""),
+          (Target::Box, "bTkwr", ""),
++         (Target::Thumb, "bTkwrs", ""),
+          (Target::Before, "bckwrpisoaft", ""),
+          (Target::After, "bckwrpisoaft", ""),
+       ] {
+diff --git a/crates/themes/src/elements/selector.rs b/crates/themes/src/elements/selector.rs
+index c313a93c..9db3a762 100644
+--- a/crates/themes/src/elements/selector.rs
++++ b/crates/themes/src/elements/selector.rs
+@@ -29,6 +29,9 @@ pub enum Target {
+    Icon,
+    /// A background or border painted inside an element.
+    Box,
++   /// The round handle of a slider painted inside an element: a filled box as
++   /// wide as it is high.
++   Thumb,
+    /// An element of the theme's own, first among the element's children.
+    Before,
+    /// An element of the theme's own, last among the element's children.
+@@ -36,13 +39,14 @@ pub enum Target {
+ }
+ 
+ impl Target {
+-   const WORDS: [(&str, Self); 8] = [
++   const WORDS: [(&str, Self); 9] = [
+       ("svg", Self::Svg),
+       ("node", Self::Node),
+       ("::text", Self::Text),
+       ("::image", Self::Image),
+       ("::icon", Self::Icon),
+       ("::box", Self::Box),
++      ("::thumb", Self::Thumb),
+       ("::before", Self::Before),
+       ("::after", Self::After),
+    ];
+@@ -66,7 +70,13 @@ impl Target {
+    pub const fn painted(self) -> bool {
+       matches!(
+          self,
+-         Self::Text | Self::Image | Self::Icon | Self::Box | Self::Before | Self::After
++         Self::Text
++            | Self::Image
++            | Self::Icon
++            | Self::Box
++            | Self::Thumb
++            | Self::Before
++            | Self::After
+       )
+    }
+ 
+diff --git a/crates/themes/src/spec.rs b/crates/themes/src/spec.rs
+index 8e0bdb2f..12ccd29b 100644
+--- a/crates/themes/src/spec.rs
++++ b/crates/themes/src/spec.rs
+@@ -45,13 +45,16 @@ pub struct ResolvedPalette {
+    pub mode:         ThemeMode,
+    pub tokens:       BTreeMap<String, Color>,
+    pub radius_scale: Option<f32>,
++   /// `--slider-track-size`, in whole pixels at 100% zoom. Less than a
++   /// slider's handle, which element rules tell from the track by its size.
++   pub slider_track: Option<f32>,
+ }
+ 
+ impl ResolvedPalette {
+    #[must_use]
+    #[allow(clippy::missing_const_for_fn)] // BTreeMap::is_empty is not const on stable
+    pub fn is_active(&self) -> bool {
+-      !self.tokens.is_empty() || self.radius_scale.is_some()
++      !self.tokens.is_empty() || self.radius_scale.is_some() || self.slider_track.is_some()
+    }
+ 
+    /// This palette with every translucent token laid over an opaque
+@@ -84,6 +87,7 @@ impl ResolvedPalette {
+          mode: self.mode,
+          tokens,
+          radius_scale: self.radius_scale,
++         slider_track: self.slider_track,
+       }
+    }
+ }
+@@ -102,6 +106,11 @@ fn extract_radius_scale(vars: &BTreeMap<String, String>) -> Option<f32> {
+    parse_float(vars.get("--radius-scale").map(String::as_str), 0.0..=2.5)
+ }
+ 
++fn extract_slider_track(vars: &BTreeMap<String, String>) -> Option<f32> {
++   let (px, unit) = parse_number(vars.get("--slider-track-size")?.trim())?;
++   (unit == "px" && px.fract() == 0.0 && (2.0..=14.0).contains(&px)).then_some(px)
++}
++
+ impl ThemeSpec {
+    /// Parses a `.theme.css` stylesheet.
+    #[must_use]
+@@ -209,6 +218,7 @@ impl ThemeSpec {
+          mode,
+          tokens,
+          radius_scale,
++         slider_track: extract_slider_track(&resolved_vars),
+       }
+    }
+ 
+@@ -248,6 +258,22 @@ mod tests {
+       params::Picked,
+    };
+ 
++   #[test]
++   fn a_slider_track_is_a_few_whole_pixels() {
++      for (value, px) in [
++         ("14px", Some(14.0)),
++         ("var(--n)", Some(8.0)),
++         ("15px", None),
++         ("6.5px", None),
++         ("50%", None),
++      ] {
++         let css = format!(":root {{ --n: 8px; --slider-track-size: {value}; }}");
++         let resolved = ThemeSpec::parse_css(&css).resolve(ThemeMode::Dark);
++         assert_eq!(resolved.slider_track, px, "{value}");
++         assert!(resolved.tokens.is_empty(), "{value}");
++      }
++   }
++
+    #[test]
+    fn finds_a_background_shader_outside_comments() {
+       let shader = ":root { --x: #fff; }\n@shader background {\n fn f() {}\n}";
+diff --git a/docs/element-rules.md b/docs/element-rules.md
+index 5a440480..8d1280a8 100644
+--- a/docs/element-rules.md
++++ b/docs/element-rules.md
+@@ -63,7 +63,8 @@ The debug shell records the IDs of the containers Discord lays out, and DevTools
+ | `#x:not(:first-child)` | yes | one part inside |
+ | `#x:hover` | yes | at the very end, on a container with an ID |
+ | `#x svg`, `#x > node` | yes | an icon, a layout box that is no container |
+-| `#x::text`, `#x::icon`, `#x::image`, `#x::box`, `#x::after`, `#x::before` | yes | what `#x` paints, and elements added first and last among its children |
++| `#x::text`, `#x::icon`, `#x::image`, `#x::box`, `#x::thumb`, `#x::after`, `#x::before` | yes | what `#x` paints, and elements added first and last among its children |
++| `Slider ::thumb` | yes | the round handle of a slider: a filled circle as wide as a handle is, painted anywhere inside. It takes what `::box` does, a border of its own, and `width` and `height`, which change around its middle |
+ | `*`, `body`, `#app-mount` | no | the token reader's, like `:root`: they hold variables and rules, and a property in them does nothing |
+ | `Avatar` | no | a type name is never what a rule styles |
+ | `dm-list` | no | an ID is written `#dm-list` |
+@@ -130,6 +131,10 @@ Lengths are pixels at 100% zoom: `px` are written as rems, a 16th of one, which
+ | `@media (min-width: 800px) { #x { gap: 4px; } }`, `@media (prefers-color-scheme: dark) and (min-width: 800px) { }` | no | `@media` is read for `prefers-color-scheme` only |
+ | `@layer base { }` | no | |
+ 
++## The track of a slider
++
++`--slider-track-size: 14px` in `:root` makes every slider's track that thick at 100% zoom, a whole number of pixels from 2 to 14. Discord's is 4px, and 6px under the pointer; with the variable it is the same in both. The size is a constant in the code that builds a slider, and the code reads another one while the theme is on. On x86-64 Linux only.
++
+ ## Where rules are applied
+ 
+ | Rule ends in | Applied | Hook |
+@@ -137,7 +142,7 @@ Lengths are pixels at 100% zoom: `px` are written as rems, a 16th of one, which
+ | a container (`#id`, `div`) | as the container is laid out, into its style or its hover style; `background-tint` only where Discord set a solid background | `Div`'s layout |
+ | `svg` | as an `Svg` is laid out, into its style; with no position in the selector, also its color as any icon is painted | `Svg`'s layout |
+ | `node` | into the style the box hands the layout engine | the layout request, which also reads the rem size painted `px` lengths follow |
+-| `::text`, `::icon`, `::image`, `::box` | as GPUI paints it, on a copy of the color, corners or quad; so `::text` takes a color, not a font | `Window::paint_glyph`, `paint_svg`, `paint_image`, `paint_quad` |
++| `::text`, `::icon`, `::image`, `::box`, `::thumb` | as GPUI paints it, on a copy of the color, corners or quad; so `::text` takes a color, not a font | `Window::paint_glyph`, `paint_svg`, `paint_image`, `paint_quad` |
+ | `::before`, `::after` | as the container is laid out: a container of their own put first and last among its children and styled as containers are, which GPUI lays out, paints and drops with it; `position: absolute` places one against the container, and `#x::text` and `#x::box` reach what it paints as they reach `#x`'s own | `Div`'s layout |
+ | `@font-face` | its file is read when the theme is applied and handed to GPUI's text system on Discord's UI thread; Discord's family is mapped as fonts are looked up | `TextSystem::add_fonts`, the font lookup |
+ 
+-- 
+2.98.0
+
