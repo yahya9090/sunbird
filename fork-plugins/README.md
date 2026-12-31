@@ -26,13 +26,18 @@ Copy any file into `~/.local/share/discord-phoenix/sunbird/plugins/` or install 
 - `0015` — pages of Discord's executable are handed back to the system a minute after start
 - `0016` — the updater takes the loader from the fork and everything else from upstream
 - `0017` — colors Discord hard-codes (mention hover, call buttons) follow the theme
+- `0018` — always-animate also in an unfocused window, and on avatar decorations
+- `0019` — server list buttons (read-all) draw their icon
+- `0020` — the always-trust and volume-booster plugins (200% on the slider plays up to 10x) and their tweaks
 
 ## Patches for sunbird-tools/plugins (`fork-plugins/plugins-repo/*.patch`)
 - `0001-mention-avatars-linux.patch` — Linux x86_64 port. Its native library is an asset of the
   `mention-avatars-linux-v0.1.1` release; `agents.md` says how to build and pack it
 
+- `0002-fakenitro-stickers.patch` — stickers sent as links or as Vencord's attachments show as stickers,
+  animated ones move, and edits keep them
+
 ## Not yet ported (require native Linux hooks / binary locators or rebase)
-- `VolumeBooster` above 200% (PR `#762`, Windows-only; see `VOLUME_BOOSTER_NOTES.md`)
 - `FileUpload` (PR `#995`, 59-file stale PR needing rebase)
 - `CustomRPC` (`custom-rpc.py` stands in); `MusicRichPresence` (PR `#780`) is skipped on purpose
 - `LimitlessScreenshare` (partially covered by `stream-codec-selector`)

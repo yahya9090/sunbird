@@ -1,0 +1,219 @@
+diff --git a/fakenitro/src/lib.rs b/fakenitro/src/lib.rs
+index 029cd5b..b50affc 100644
+--- a/fakenitro/src/lib.rs
++++ b/fakenitro/src/lib.rs
+@@ -182,8 +182,9 @@ struct Options {
+    #[setting(
+       key = "renderOwnMessages",
+       title = "Include your own messages",
+-      description = "Also render fake emojis, stickers, and GIFs in your own messages",
+-      default = false
++      description = "Also show the fake emojis, stickers, and GIFs you send as real ones. Everyone \
++                     without the plugin still gets a link",
++      default = true
+    )]
+    render_own_messages:  bool,
+    #[setting(
+@@ -320,6 +321,8 @@ struct State {
+    /// MESSAGE_UPDATE frames drop their fake embeds too.
+    transformed:      HashMap<u64, Vec<u64>>,
+    transformed_by:   VecDeque<u64>,
++   /// The sticker links taken out of our own messages, which an edit puts back.
++   own_links:        HashMap<u64, String>,
+    /// The real tier before any spoofing, from the app's cache. None until the
+    /// account has synced there once.
+    premium:          Option<u64>,
+@@ -441,6 +444,8 @@ struct Patterns {
+    asset:        Pattern,
+    gif_link:     Pattern,
+    gif_url:      Pattern,
++   /// The name Vencord's FakeNitro uploads an animated sticker's GIF under.
++   sticker_file: Pattern,
+ }
+ 
+ impl Patterns {
+@@ -461,6 +466,7 @@ impl Patterns {
+             r"^https?://(?:(?:www\.)?(?:tenor\.com/view/|giphy\.com/gifs/|klipy\.com/gifs/)|(?:media\d*|c|i)\.tenor\.com/|(?:media\d*|i)\.giphy\.com/|static\.klipy\.com/|[^\s?#]+\.gif(?:[?#]|$))",
+             PatternFlags::IGNORE_CASE,
+          )?,
++         sticker_file: Pattern::parse(r"^(\d{15,22})\.gif$", PatternFlags::IGNORE_CASE)?,
+       })
+    }
+ 
+@@ -690,14 +696,15 @@ fn emoji_link(emoji: &Emoji, options: &Options) -> String {
+    options.linked(&emoji.name, url)
+ }
+ 
+-/// A link shows an animated PNG sticker's first frame only.
++/// A PNG link shows an animated PNG sticker's first frame only, so one links to
++/// the animated WebP Discord's media proxy makes of it.
+ fn sticker_link(id: u64, sticker: &Sticker, options: &Options) -> String {
+    let mut url = String::from("https://media.discordapp.net/stickers/");
+    url.push_str(&id.to_string());
+-   url.push_str(if matches!(sticker.format, StickerFormat::Gif) {
+-      ".gif?size="
+-   } else {
+-      ".png?size="
++   url.push_str(match sticker.format {
++      StickerFormat::Gif => ".gif?size=",
++      StickerFormat::Apng => ".webp?animated=true&size=",
++      _ => ".png?size=",
+    });
+    url.push_str(options.sticker_size.as_str());
+    url.push_str("&name=");
+@@ -794,6 +801,9 @@ impl Render<'_> {
+       {
+          return;
+       }
++      if self.options.render_fake_stickers {
++         self.uploads(message);
++      }
+       // Embed-only MESSAGE_UPDATE frames carry no content.
+       let Some(content) = message.content() else {
+          if let Some(id) = message.id()
+@@ -813,18 +823,18 @@ impl Render<'_> {
+          let _ = message.set_content(&rendered);
+       }
+ 
+-      if !found.is_empty() {
+-         let mut items = message.sticker_items();
+-         let existing = items.len();
+-         for item in found {
+-            if !items.iter().any(|kept| kept.id == item.id) {
+-               items.push(item);
+-            }
+-         }
+-         if items.len() > existing {
+-            let _ = message.set_sticker_items(&items);
++      if let Some(id) = message.id()
++         && self.me.is_some()
++         && message.author().and_then(|author| author.id()) == self.me
++      {
++         let links = self.sticker_links(&content);
++         if links.is_empty() || found.is_empty() {
++            self.state.own_links.remove(&id);
++         } else {
++            self.state.own_links.insert(id, links);
+          }
+       }
++      add_stickers(message, found);
+       if !ids.is_empty() {
+          self.strip_embeds(message, &ids);
+          if let Some(id) = message.id() {
+@@ -833,6 +843,61 @@ impl Render<'_> {
+       }
+    }
+ 
++   /// The sticker links outside code in `content`, one space between two.
++   fn sticker_links(&self, content: &str) -> String {
++      let mut links = String::new();
++      let _ = outside_code(&self.patterns.code, content, |part| {
++         for hit in self.patterns.sticker_link.find(part) {
++            if let Some(link) = part.get(hit.whole.start as usize..hit.whole.end as usize) {
++               if !links.is_empty() {
++                  links.push(' ');
++               }
++               links.push_str(link);
++            }
++         }
++         part.to_owned()
++      });
++      links
++   }
++
++   /// Turns the GIFs Vencord uploads for animated stickers into the stickers.
++   /// Only one of a server we know is, since any GIF can have a number for a
++   /// name.
++   fn uploads(&self, message: &Message) {
++      let sticker = |name: &str| {
++         let hit = self.patterns.sticker_file.find(name).into_iter().next()?;
++         let id = group(name, &hit, 1)?.parse().ok()?;
++         let known = self.state.stickers.get(&id)?;
++         Some(StickerItem {
++            id,
++            name: known.name.clone(),
++            format: known.format,
++         })
++      };
++      let found = message
++         .attachments()
++         .iter()
++         .map(|file| file.filename().and_then(|name| sticker(&name)))
++         .collect::<Vec<_>>();
++      if found.iter().all(Option::is_none) {
++         return;
++      }
++      let json = message.json();
++      let Some(files) = json.get("attachments") else {
++         return;
++      };
++      let kept = files
++         .items()
++         .iter()
++         .zip(&found)
++         .filter(|(_, sticker)| sticker.is_none())
++         .map(|(file, _)| file.to_text())
++         .collect::<Vec<_>>();
++      if json.set("attachments", &format!("[{}]", kept.join(","))) {
++         add_stickers(message, found.into_iter().flatten().collect());
++      }
++   }
++
+    /// Drops the image embeds Discord made for links turned into emojis or
+    /// stickers.
+    fn strip_embeds(&self, message: &Message, ids: &[u64]) {
+@@ -972,6 +1037,19 @@ impl Render<'_> {
+    }
+ }
+ 
++fn add_stickers(message: &Message, found: Vec<StickerItem>) {
++   let mut items = message.sticker_items();
++   let existing = items.len();
++   for item in found {
++      if !items.iter().any(|kept| kept.id == item.id) {
++         items.push(item);
++      }
++   }
++   if items.len() > existing {
++      let _ = message.set_sticker_items(&items);
++   }
++}
++
+ fn render(message: &Message) {
+    let options = Options::load();
+    if !options.rendering() {
+@@ -1770,7 +1848,7 @@ struct Fakenitro;
+    grants: [rewrite, discord_write, messages],
+    description: "Unlocks Nitro stream quality, themes and app icons, sends custom emojis and \
+                  stickers as links, and renders fake emojis, stickers, and GIFs as real ones",
+-   version: "0.7.9",
++   version: "0.8.0",
+    author: "mantikafasi",
+ )]
+ impl Plugin for Fakenitro {
+@@ -1975,9 +2053,24 @@ impl Plugin for Fakenitro {
+       let Some(message) = body.messages().into_iter().next() else {
+          return RequestVerdict::Keep;
+       };
+-      let Some(content) = message.content().filter(|content| content.contains(':')) else {
++      let Some(mut content) = message.content() else {
+          return RequestVerdict::Keep;
+       };
++      // An edit starts from the message as we showed it, without its stickers.
++      if matches!(request.method, Method::Patch)
++         && let Some(id) = request.message
++         && let Some(links) = STATE.with_borrow(|state| state.own_links.get(&id).cloned())
++         && !content.contains(&links)
++      {
++         if !content.is_empty() {
++            content.push(' ');
++         }
++         content.push_str(&links);
++         let _ = message.set_content(&content);
++      }
++      if !content.contains(':') {
++         return RequestVerdict::Keep;
++      }
+       let guild = request
+          .channel
+          .and_then(|channel| STATE.with_borrow(|state| state.channel_guild.get(&channel).copied()));

@@ -28,6 +28,10 @@ this file holds what is only true here. Target: Discord Phoenix 2.0.102204, Linu
   file. Both are on the debug shell (127.0.0.1:4242, token in the data folder).
 - Element rules do change geometry. Type names work as ancestors: `leyline::hosted::Switch`,
   `leyline::hosted::slider::Slider`, `SwitchIndicator > div`.
+- `crates/plugin-harness` runs every plugin without Discord: pack them (`plugin-pack <plugin dir>... --out <dir>`,
+  with fakenitro, message-logger and role-color-everywhere from the other repo), set `SUNBIRD_PLUGINS` to that
+  folder, `SUNBIRD_STAND_IN` to a release `libstand_in.so` and `SUNBIRD_EVENTS` to a folder holding
+  `linux.events` (`sigscan <discord-phoenix> events`), then `cargo test -p plugin-harness --test plugins`.
 - The installed launcher updates from assets.sunbird.tools, not from this fork: keep `auto_update=false`
   in `launcher.conf`, or it replaces the fork's loader with upstream's.
 
@@ -65,7 +69,7 @@ only stores state: Quickshell shows its controls.
 ## Open
 - Material 3 Expressive switches and sliders: colors are done, geometry is not.
 - An element picker easier than DevTools' Elements tab.
-- VolumeBooster above 200%, FileUpload (#995), LimitlessScreenshare,
+- FileUpload (#995), LimitlessScreenshare,
   ExpressionManager. MusicRichPresence is skipped on purpose.
 - Memory: of 970 MB resident, 440 MB was Discord's executable, which the locators page in (`trim.rs`
   hands it back), 290 MB is private and 30 MB the mapped cache. The private part is not broken down yet.

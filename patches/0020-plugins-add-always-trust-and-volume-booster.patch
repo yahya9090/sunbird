@@ -1,0 +1,1075 @@
+From 351199e5093b4ea5e1f554ccc04145c64082d0ef Mon Sep 17 00:00:00 2001
+From: yahya9090 <yahya9090@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 20:55:14 +0300
+Subject: [PATCH] plugins: add always-trust and volume-booster
+
+always-trust opens links and downloads files without asking, each behind its own
+tweak instead of an environment variable. volume-booster plays a person at 200%
+up to ten times as loud: two pointers in Discord's audio library take the volume
+after its caps, and only those change, so the slider and saved volumes stay
+Discord's.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../tests/plugins/always_trust.rs             |  10 +
+ crates/plugin-harness/tests/plugins/main.rs   |   2 +
+ .../tests/plugins/volume_booster.rs           |  13 ++
+ crates/runtime-desktop/src/always_trust.rs    | 141 +++++++++-----
+ crates/runtime-desktop/src/holds.rs           |  38 +++-
+ crates/runtime-desktop/src/lib.rs             |   5 +
+ crates/runtime-desktop/src/voice_boost.rs     | 180 ++++++++++++++++++
+ crates/runtime/src/capabilities.rs            |  11 +-
+ crates/runtime/src/platform.rs                |  14 ++
+ crates/sdk/src/lib.rs                         |  14 ++
+ crates/sigs/src/locate.rs                     |   6 +-
+ crates/sigs/src/locate/always_trust.rs        |  35 +++-
+ crates/sigs/src/locate/voice_boost.rs         | 106 +++++++++++
+ plugins/Cargo.lock                            |  14 ++
+ plugins/Cargo.toml                            |   2 +
+ plugins/always-trust/Cargo.toml               |  11 ++
+ plugins/always-trust/src/lib.rs               |  37 ++++
+ plugins/volume-booster/Cargo.toml             |  11 ++
+ plugins/volume-booster/src/lib.rs             |  67 +++++++
+ 19 files changed, 659 insertions(+), 58 deletions(-)
+ create mode 100644 crates/plugin-harness/tests/plugins/always_trust.rs
+ create mode 100644 crates/plugin-harness/tests/plugins/volume_booster.rs
+ create mode 100644 crates/runtime-desktop/src/voice_boost.rs
+ create mode 100644 crates/sigs/src/locate/voice_boost.rs
+ create mode 100644 plugins/always-trust/Cargo.toml
+ create mode 100644 plugins/always-trust/src/lib.rs
+ create mode 100644 plugins/volume-booster/Cargo.toml
+ create mode 100644 plugins/volume-booster/src/lib.rs
+
+diff --git a/crates/plugin-harness/tests/plugins/always_trust.rs b/crates/plugin-harness/tests/plugins/always_trust.rs
+new file mode 100644
+index 00000000..43868943
+--- /dev/null
++++ b/crates/plugin-harness/tests/plugins/always_trust.rs
+@@ -0,0 +1,10 @@
++use phoenix_runtime::Tweak;
++use plugin_harness::scenario;
++
++scenario!(trusts_links_and_files_apart, |app| {
++   assert_eq!(app.tweaks(), [Tweak::TrustFiles, Tweak::TrustLinks]);
++   app.setting("files").switch(false);
++   assert_eq!(app.tweaks(), [Tweak::TrustLinks]);
++   app.setting("links").switch(false);
++   assert!(app.tweaks().is_empty());
++});
+diff --git a/crates/plugin-harness/tests/plugins/main.rs b/crates/plugin-harness/tests/plugins/main.rs
+index 9a083c99..d8a3354b 100644
+--- a/crates/plugin-harness/tests/plugins/main.rs
++++ b/crates/plugin-harness/tests/plugins/main.rs
+@@ -9,6 +9,7 @@ mod active_account_badge;
+ mod always_animate;
+ mod always_expand_roles;
+ mod always_super;
++mod always_trust;
+ mod anonymise_file_names;
+ mod audio_spectrum;
+ mod auto_dnd_while_playing;
+@@ -112,4 +113,5 @@ mod view_icons;
+ mod view_raw;
+ mod voice_indicator;
+ mod voice_message_button;
++mod volume_booster;
+ mod who_reacted;
+diff --git a/crates/plugin-harness/tests/plugins/volume_booster.rs b/crates/plugin-harness/tests/plugins/volume_booster.rs
+new file mode 100644
+index 00000000..632fbd50
+--- /dev/null
++++ b/crates/plugin-harness/tests/plugins/volume_booster.rs
+@@ -0,0 +1,13 @@
++use phoenix_runtime::Tweak;
++use plugin_harness::scenario;
++
++scenario!(starts_at_four_times, |app| {
++   assert_eq!(app.tweaks(), [Tweak::VoiceBoost(400)]);
++});
++
++scenario!(follows_the_slider, |app| {
++   app.setting("multiplier").number(7.5);
++   assert_eq!(app.tweaks(), [Tweak::VoiceBoost(750)]);
++   app.restart();
++   assert_eq!(app.tweaks(), [Tweak::VoiceBoost(750)]);
++});
+diff --git a/crates/runtime-desktop/src/always_trust.rs b/crates/runtime-desktop/src/always_trust.rs
+index f51d1db5..57899ecd 100644
+--- a/crates/runtime-desktop/src/always_trust.rs
++++ b/crates/runtime-desktop/src/always_trust.rs
+@@ -1,52 +1,42 @@
+-//! AlwaysTrust: bypasses Discord's "Leaving Discord" link/protocol warning
+-//! modal by returning `true` from `MaskedLinkStore`'s domain and protocol
+-//! trust checks (`is_trusted_domain` and `is_trusted_protocol`).
++//! Links that open and files that download without Discord asking first, for
++//! the `trust-links` and `trust-files` tweaks, like Vencord's AlwaysTrust.
+ //!
+-//! Enabled by default when compiled into the fork. Set
+-//! `SUNBIRD_ALWAYS_TRUST=0` to restore Discord's default warning dialog.
++//! Before it opens a link Discord looks its site or protocol up in the ones
++//! the user trusted from the "Leaving Discord" dialog, and is told it is one.
++//! Before it downloads a file it asks whether its name says it can run code,
++//! and is told it does not. Sites Discord knows to be harmful stay blocked:
++//! that is another list.
+ 
+ use std::{
+    ffi::c_void,
+-   sync::OnceLock,
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         Ordering,
++      },
++   },
+ };
+ 
+ use phoenix_hook::image::Image;
+ 
+-type IsTrustedFn = unsafe extern "C" fn(*const c_void, *const u8, usize) -> bool;
+-
+-static ORIG_DOMAIN: OnceLock<IsTrustedFn> = OnceLock::new();
+-static ORIG_PROTOCOL: OnceLock<IsTrustedFn> = OnceLock::new();
++/// `trusted(app, name, len) -> bool`.
++type TrustedFn = unsafe extern "C" fn(*const c_void, *const u8, usize) -> bool;
++/// `runs_code(name, len) -> bool`.
++type RunsCodeFn = unsafe extern "C" fn(*const u8, usize) -> bool;
+ 
+-fn disabled_by_env() -> bool {
+-   matches!(
+-      std::env::var("SUNBIRD_ALWAYS_TRUST").as_deref(),
+-      Ok("0") | Ok("false") | Ok("off")
+-   )
+-}
+-
+-unsafe extern "C" fn domain_detour(app: *const c_void, ptr: *const u8, len: usize) -> bool {
+-   if !disabled_by_env() {
+-      return true;
+-   }
+-   if let Some(orig) = ORIG_DOMAIN.get() {
+-      // SAFETY: forwards original arguments to the located function.
+-      return unsafe { orig(app, ptr, len) };
+-   }
+-   true
+-}
++static DOMAIN: OnceLock<TrustedFn> = OnceLock::new();
++static PROTOCOL: OnceLock<TrustedFn> = OnceLock::new();
++static RUNS_CODE: OnceLock<RunsCodeFn> = OnceLock::new();
++static LINKS: AtomicBool = AtomicBool::new(false);
++static FILES: AtomicBool = AtomicBool::new(false);
+ 
+-unsafe extern "C" fn protocol_detour(app: *const c_void, ptr: *const u8, len: usize) -> bool {
+-   if !disabled_by_env() {
+-      return true;
+-   }
+-   if let Some(orig) = ORIG_PROTOCOL.get() {
+-      // SAFETY: forwards original arguments to the located function.
+-      return unsafe { orig(app, ptr, len) };
+-   }
+-   true
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   install_links(image, ix);
++   install_files(image, ix);
+ }
+ 
+-pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++fn install_links(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    let found = match crate::located::get("always_trust::always_trust", || {
+       phoenix_sigs::locate::always_trust::always_trust(ix)
+    }) {
+@@ -56,31 +46,78 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+          return;
+       },
+    };
+-
+-   // SAFETY: runs before Discord's threads; detours match the located ABI.
+-   if let Some(orig) = unsafe {
+-      crate::hook::<IsTrustedFn>(
++   // SAFETY: runs before Discord's threads; the detour has the function's ABI
++   // and forwards every argument.
++   if let Some(original) = unsafe {
++      crate::hook::<TrustedFn>(
+          image,
+          found.is_trusted_domain,
+          domain_detour as *const () as usize,
+-         "always trust domain",
++         "always trust: domains",
+       )
+    } {
+-      let _ = ORIG_DOMAIN.set(orig);
++      let _ = DOMAIN.set(original);
+    }
+-   if let Some(orig) = unsafe {
+-      crate::hook::<IsTrustedFn>(
++   // SAFETY: as above.
++   if let Some(original) = unsafe {
++      crate::hook::<TrustedFn>(
+          image,
+          found.is_trusted_protocol,
+          protocol_detour as *const () as usize,
+-         "always trust protocol",
++         "always trust: protocols",
+       )
+    } {
+-      let _ = ORIG_PROTOCOL.set(orig);
++      let _ = PROTOCOL.set(original);
+    }
+-   log::info!(
+-      "always trust: hooked domain=0x{:x} protocol=0x{:x}",
+-      found.is_trusted_domain,
+-      found.is_trusted_protocol
+-   );
++}
++
++fn install_files(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::get("always_trust::runs_code", || {
++      phoenix_sigs::locate::always_trust::runs_code(ix)
++   }) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("always trust: {err}");
++         return;
++      },
++   };
++   // SAFETY: as in `install_links`.
++   if let Some(original) = unsafe {
++      crate::hook::<RunsCodeFn>(
++         image,
++         found,
++         runs_code_detour as *const () as usize,
++         "always trust: files",
++      )
++   } {
++      let _ = RUNS_CODE.set(original);
++   }
++}
++
++pub fn links_ready() -> bool {
++   DOMAIN.get().is_some() && PROTOCOL.get().is_some()
++}
++
++pub fn files_ready() -> bool {
++   RUNS_CODE.get().is_some()
++}
++
++pub fn trust(links: bool, files: bool) {
++   LINKS.store(links, Ordering::Relaxed);
++   FILES.store(files, Ordering::Relaxed);
++}
++
++unsafe extern "C" fn domain_detour(app: *const c_void, name: *const u8, len: usize) -> bool {
++   // SAFETY: forwards the function's own arguments.
++   LINKS.load(Ordering::Relaxed) || unsafe { DOMAIN.wait()(app, name, len) }
++}
++
++unsafe extern "C" fn protocol_detour(app: *const c_void, name: *const u8, len: usize) -> bool {
++   // SAFETY: forwards the function's own arguments.
++   LINKS.load(Ordering::Relaxed) || unsafe { PROTOCOL.wait()(app, name, len) }
++}
++
++unsafe extern "C" fn runs_code_detour(name: *const u8, len: usize) -> bool {
++   // SAFETY: forwards the function's own arguments.
++   !FILES.load(Ordering::Relaxed) && unsafe { RUNS_CODE.wait()(name, len) }
+ }
+diff --git a/crates/runtime-desktop/src/holds.rs b/crates/runtime-desktop/src/holds.rs
+index 50be3a6b..fb3aae70 100644
+--- a/crates/runtime-desktop/src/holds.rs
++++ b/crates/runtime-desktop/src/holds.rs
+@@ -96,8 +96,14 @@ pub enum Hold {
+    YoutubeEmbedUnblock,
+    /// Avatars, icons and banners always move ([`crate::animated_images`]).
+    AnimateImages,
++   /// Links open without a question ([`crate::always_trust`]).
++   TrustLinks,
++   /// Files that can run code download without one ([`crate::always_trust`]).
++   TrustFiles,
+    /// Spotify embeds play at this volume ([`crate::embed_script`]).
+    SpotifyEmbedVolume(u8),
++   /// A person at 200% in a call plays at this percentage ([`crate::voice_boost`]).
++   VoiceBoost(u16),
+ }
+ 
+ struct Held {
+@@ -156,7 +162,10 @@ impl Hold {
+          Self::YoutubeEmbedAds => "YouTube embed ads",
+          Self::YoutubeEmbedUnblock => "refused YouTube embeds",
+          Self::AnimateImages => "always animated images",
++         Self::TrustLinks => "trusted links",
++         Self::TrustFiles => "trusted files",
+          Self::SpotifyEmbedVolume(_) => "Spotify embed volume",
++         Self::VoiceBoost(_) => "voice boost",
+       }
+    }
+ }
+@@ -314,8 +323,16 @@ pub fn take(owner: &str, hold: Hold) -> Option<u64> {
+       Hold::YoutubeEmbedAds | Hold::YoutubeEmbedUnblock | Hold::SpotifyEmbedVolume(_) => false,
+       #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+       Hold::AnimateImages => crate::animated_images::ready(),
++      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
++      Hold::TrustLinks => crate::always_trust::links_ready(),
++      #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
++      Hold::TrustFiles => crate::always_trust::files_ready(),
+       #[cfg(not(all(x86_desktop, any(windows, target_os = "linux"))))]
+-      Hold::AnimateImages => false,
++      Hold::AnimateImages | Hold::TrustLinks | Hold::TrustFiles => false,
++      #[cfg(all(x86_desktop, target_os = "linux"))]
++      Hold::VoiceBoost(_) => crate::voice_boost::ready(),
++      #[cfg(not(all(x86_desktop, target_os = "linux")))]
++      Hold::VoiceBoost(_) => false,
+    };
+    note(owner, &hold, taken);
+    if !taken {
+@@ -413,7 +430,10 @@ fn drop_where(gone: impl Fn(&Held) -> bool) {
+          | Hold::YoutubeEmbedAds
+          | Hold::YoutubeEmbedUnblock
+          | Hold::AnimateImages
+-         | Hold::SpotifyEmbedVolume(_) => {},
++         | Hold::TrustLinks
++         | Hold::TrustFiles
++         | Hold::SpotifyEmbedVolume(_)
++         | Hold::VoiceBoost(_) => {},
+       }
+       false
+    });
+@@ -559,5 +579,17 @@ fn apply(held: &[Held]) {
+       }),
+    });
+    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+-   crate::animated_images::enable(held.iter().any(|entry| entry.hold == Hold::AnimateImages));
++   {
++      let held = |hold: Hold| held.iter().any(|entry| entry.hold == hold);
++      crate::animated_images::enable(held(Hold::AnimateImages));
++      crate::always_trust::trust(held(Hold::TrustLinks), held(Hold::TrustFiles));
++   }
++   #[cfg(all(x86_desktop, target_os = "linux"))]
++   crate::voice_boost::set(held.iter().rev().find_map(|entry| {
++      if let Hold::VoiceBoost(percent) = entry.hold {
++         Some(percent)
++      } else {
++         None
++      }
++   }));
+ }
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index d8995f5f..7943278b 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -178,6 +178,8 @@ mod views;
+ mod trim;
+ #[cfg(any(x86_desktop, target_os = "macos"))]
+ mod voice;
++#[cfg(all(x86_desktop, target_os = "linux"))]
++mod voice_boost;
+ #[cfg(any(x86_desktop, arm64_desktop))]
+ mod voice_join;
+ #[cfg(all(target_os = "linux", x86_desktop))]
+@@ -1601,7 +1603,10 @@ impl Platform for Desktop {
+          Tweak::YoutubeEmbedAds => Hold::YoutubeEmbedAds,
+          Tweak::YoutubeEmbedUnblock => Hold::YoutubeEmbedUnblock,
+          Tweak::AnimateImages => Hold::AnimateImages,
++         Tweak::TrustLinks => Hold::TrustLinks,
++         Tweak::TrustFiles => Hold::TrustFiles,
+          Tweak::SpotifyEmbedVolume(percent) => Hold::SpotifyEmbedVolume(percent),
++         Tweak::VoiceBoost(percent) => Hold::VoiceBoost(percent),
+       };
+       holds::take(plugin, hold)
+          .map(Holding::Tweak)
+diff --git a/crates/runtime-desktop/src/voice_boost.rs b/crates/runtime-desktop/src/voice_boost.rs
+new file mode 100644
+index 00000000..7fe85b30
+--- /dev/null
++++ b/crates/runtime-desktop/src/voice_boost.rs
+@@ -0,0 +1,180 @@
++//! People in a call louder than Discord's 200%, for the `voice-boost-<n>`
++//! tweak, like Vencord's VolumeBooster.
++//!
++//! Discord's slider, and the volume it saves and syncs, stay between 0 and
++//! 200%. What changes is how loud the part above 100% plays: at 200% the audio
++//! library gets `n` percent. It asks through two pointers of its own
++//! ([`phoenix_sigs::locate::voice_boost`]), so no code is written.
++
++use std::{
++   sync::{
++      OnceLock,
++      atomic::{
++         AtomicBool,
++         AtomicU32,
++         Ordering,
++      },
++   },
++   thread,
++   time::Duration,
++};
++
++use phoenix_hook::image::{
++   Image,
++   swap_words,
++};
++use phoenix_sigs::locate::voice_boost::voice_boost;
++
++/// `set(source, volume)`.
++type SetFn = unsafe extern "C" fn(usize, f32);
++/// `start(out, mixer, flag, decoder, source, muted, volume) -> out`.
++type StartFn = unsafe extern "C" fn(usize, usize, usize, usize, usize, usize, f32) -> usize;
++
++const LIBRARY: &str = "libdiscord_media_core.so";
++/// How often to look for the audio library until Discord loads it.
++const LOOK: Duration = Duration::from_secs(2);
++/// What Discord plays at the end of its slider, in percent.
++const STOCK: u32 = 200;
++
++static SET: OnceLock<SetFn> = OnceLock::new();
++static START: OnceLock<StartFn> = OnceLock::new();
++static LOOKING: AtomicBool = AtomicBool::new(false);
++static FAILED: AtomicBool = AtomicBool::new(false);
++/// What the end of the slider plays at, in percent.
++static LOUDEST: AtomicU32 = AtomicU32::new(STOCK);
++
++/// Whether the tweak can work, as far as is known before the library loads.
++pub fn ready() -> bool {
++   !FAILED.load(Ordering::Acquire)
++}
++
++/// Plays the end of the slider at `percent`, or as Discord does for `None`. A
++/// person already heard changes when their slider moves or they rejoin.
++pub fn set(percent: Option<u16>) {
++   LOUDEST.store(percent.map_or(STOCK, u32::from), Ordering::Release);
++   if percent.is_none() || LOOKING.swap(true, Ordering::AcqRel) {
++      return;
++   }
++   let spawned = thread::Builder::new()
++      .name("sunbird-boost".to_owned())
++      .spawn(look);
++   if let Err(err) = spawned {
++      log::warn!("voice boost: {err}");
++      LOOKING.store(false, Ordering::Release);
++   }
++}
++
++/// Waits for the audio library, then swaps its pointers.
++fn look() {
++   loop {
++      // SAFETY: the images are dropped before the next look, and only the audio
++      // library's code and constants are read, which Discord never unloads.
++      let library = unsafe { Image::loaded() }
++         .into_iter()
++         .find(|image| image.file_name() == LIBRARY);
++      if let Some(library) = library {
++         if let Err(err) = install(&library) {
++            log::warn!("voice boost: {err}");
++            FAILED.store(true, Ordering::Release);
++         }
++         return;
++      }
++      thread::sleep(LOOK);
++   }
++}
++
++fn install(library: &Image<'static>) -> Result<(), String> {
++   let found = voice_boost(library)?;
++   let read = |slot| {
++      library
++         .read_usize(slot)
++         .filter(|&to| library.is_code(to))
++         .ok_or_else(|| "a pointer leads nowhere".to_owned())
++   };
++   let (set, start) = (read(found.set)?, read(found.start)?);
++   // SAFETY: the locator checked that both pointers hold functions called with
++   // these arguments. They are kept before a detour can run.
++   unsafe {
++      let _ = SET.set(std::mem::transmute::<usize, SetFn>(set));
++      let _ = START.set(std::mem::transmute::<usize, StartFn>(start));
++   }
++   // SAFETY: both are aligned words of the loaded library, and its threads may
++   // call either value: each detour takes the function's arguments.
++   unsafe {
++      swap_words(&[
++         (found.set, set_detour as *const () as usize),
++         (found.start, start_detour as *const () as usize),
++      ])
++   }
++   .map_err(|err| err.to_string())?;
++   log::info!("voice boost: ready");
++   Ok(())
++}
++
++unsafe extern "C" fn set_detour(source: usize, volume: f32) {
++   if let Some(original) = SET.get() {
++      // SAFETY: the library's own arguments, with another volume.
++      unsafe { original(source, boosted(volume)) };
++   }
++}
++
++unsafe extern "C" fn start_detour(
++   out: usize,
++   mixer: usize,
++   flag: usize,
++   decoder: usize,
++   source: usize,
++   muted: usize,
++   volume: f32,
++) -> usize {
++   let Some(original) = START.get() else {
++      return out;
++   };
++   // SAFETY: the library's own arguments, with another volume.
++   unsafe {
++      original(
++         out,
++         mixer,
++         flag,
++         decoder,
++         source,
++         muted,
++         boosted(volume),
++      )
++   }
++}
++
++fn boosted(volume: f32) -> f32 {
++   scale(volume, LOUDEST.load(Ordering::Acquire))
++}
++
++/// `volume` with the part above 1 stretched so that 2 becomes `loudest`
++/// percent.
++fn scale(volume: f32, loudest: u32) -> f32 {
++   if volume > 1.0 {
++      (volume - 1.0).mul_add(loudest as f32 / 100.0 - 1.0, 1.0)
++   } else {
++      volume
++   }
++}
++
++#[cfg(test)]
++mod tests {
++   use super::{
++      STOCK,
++      scale,
++   };
++
++   #[test]
++   fn only_the_part_above_full_volume_is_stretched() {
++      for volume in [0.0, 0.25, 1.0, 1.5, 2.0] {
++         assert_eq!(scale(volume, STOCK), volume);
++      }
++      assert_eq!(scale(0.5, 1000), 0.5);
++      assert_eq!(scale(1.0, 1000), 1.0);
++      assert_eq!(scale(1.5, 400), 2.5);
++      assert_eq!(scale(2.0, 400), 4.0);
++      assert_eq!(scale(2.0, 1000), 10.0);
++      assert!(scale(f32::NAN, 400).is_nan());
++   }
++}
+diff --git a/crates/runtime/src/capabilities.rs b/crates/runtime/src/capabilities.rs
+index aa60ab85..2614e75d 100644
+--- a/crates/runtime/src/capabilities.rs
++++ b/crates/runtime/src/capabilities.rs
+@@ -154,7 +154,10 @@ impl TryFrom<Tweak> for MobileTweak {
+          | Tweak::VoiceMessageWave
+          | Tweak::YoutubeEmbedUnblock
+          | Tweak::AnimateImages
+-         | Tweak::SpotifyEmbedVolume(_) => Err(UiRefusal::NotOnThisPlatform),
++         | Tweak::TrustLinks
++         | Tweak::TrustFiles
++         | Tweak::SpotifyEmbedVolume(_)
++         | Tweak::VoiceBoost(_) => Err(UiRefusal::NotOnThisPlatform),
+       }
+    }
+ }
+@@ -187,6 +190,8 @@ impl Tweak {
+          | Self::YoutubeEmbedAds
+          | Self::YoutubeEmbedUnblock
+          | Self::AnimateImages
++         | Self::TrustLinks
++         | Self::TrustFiles
+          | Self::SpotifyEmbedVolume(_)
+             if arch != "x86_64" || !matches!(os, "windows" | "linux") =>
+          {
+@@ -209,6 +214,10 @@ impl Tweak {
+          Self::QuickReactions(count) if !(1..=Self::MAX_QUICK_REACTIONS).contains(&count) => {
+             Err(UiRefusal::Failed)
+          },
++         Self::VoiceBoost(_) if arch != "x86_64" || os != "linux" => {
++            Err(UiRefusal::NotOnThisPlatform)
++         },
++         Self::VoiceBoost(percent) if !(200..=1000).contains(&percent) => Err(UiRefusal::Failed),
+          Self::SoundVolume(percent) | Self::SpotifyEmbedVolume(percent) if percent > 100 => {
+             Err(UiRefusal::Failed)
+          },
+diff --git a/crates/runtime/src/platform.rs b/crates/runtime/src/platform.rs
+index 21e7b8ea..33bb3367 100644
+--- a/crates/runtime/src/platform.rs
++++ b/crates/runtime/src/platform.rs
+@@ -268,9 +268,17 @@ pub enum Tweak {
+    /// Avatars, server icons and banners that can move always do, not only under
+    /// the pointer. x86-64 Windows and Linux only.
+    AnimateImages,
++   /// Links open without the "Leaving Discord" question. x86-64 Windows and
++   /// Linux only.
++   TrustLinks,
++   /// Files that can run code download without a question. x86-64 Windows and
++   /// Linux only.
++   TrustFiles,
+    /// Spotify embeds play at this percentage of their volume. x86-64 Windows and
+    /// Linux only.
+    SpotifyEmbedVolume(u8),
++   /// A person at 200% in a call plays at this percentage. x86-64 Linux only.
++   VoiceBoost(u16),
+    /// Away this many minutes without input, Discord goes idle; 0 never.
+    IdleTimeout(u16),
+    /// The bars of a voice message that plays are as tall as each pitch is loud.
+@@ -361,6 +369,7 @@ const SOUND_VOLUME: &str = "sound-volume-";
+ const SILENCE_ALERT: &str = "silence-alert-";
+ const IDLE_TIMEOUT: &str = "idle-timeout-";
+ const SPOTIFY_EMBED_VOLUME: &str = "spotify-embed-volume-";
++const VOICE_BOOST: &str = "voice-boost-";
+ 
+ /// The names wasm plugins take tweaks by, in `tweaks.take`.
+ impl FromStr for Tweak {
+@@ -392,6 +401,8 @@ impl FromStr for Tweak {
+          "youtube-embed-ads" => Self::YoutubeEmbedAds,
+          "youtube-embed-unblock" => Self::YoutubeEmbedUnblock,
+          "animate-images" => Self::AnimateImages,
++         "trust-links" => Self::TrustLinks,
++         "trust-files" => Self::TrustFiles,
+          "wheel-line-height" => Self::WheelLineHeight,
+          "middle-click-autoscroll" => Self::MiddleClickAutoscroll,
+          "no-animation-message-fade" => Self::NoAnimationMessageFade,
+@@ -430,6 +441,9 @@ impl FromStr for Tweak {
+             if let Some(percent) = name.strip_prefix(SPOTIFY_EMBED_VOLUME) {
+                return percent.parse().map(Self::SpotifyEmbedVolume).map_err(drop);
+             }
++            if let Some(percent) = name.strip_prefix(VOICE_BOOST) {
++               return percent.parse().map(Self::VoiceBoost).map_err(drop);
++            }
+             if let Some(minutes) = name.strip_prefix(IDLE_TIMEOUT) {
+                return minutes.parse().map(Self::IdleTimeout).map_err(drop);
+             }
+diff --git a/crates/sdk/src/lib.rs b/crates/sdk/src/lib.rs
+index d3cede30..f0309eb1 100644
+--- a/crates/sdk/src/lib.rs
++++ b/crates/sdk/src/lib.rs
+@@ -191,6 +191,12 @@ names! {
+       /// Avatars, server icons and banners that can move always do, not only
+       /// under the pointer. x86-64 Windows and Linux only.
+       AnimateImages = "animate-images",
++      /// Links open without the "Leaving Discord" question, whatever their site
++      /// or application. x86-64 Windows and Linux only.
++      TrustLinks = "trust-links",
++      /// Files that can run code download without the "Potential Dangerous
++      /// Download" question. x86-64 Windows and Linux only.
++      TrustFiles = "trust-files",
+       /// Wheel scrolling in the message and DM lists goes as far per line as in Settings,
+       /// following Discord's zoom. Linux only.
+       WheelLineHeight = "wheel-line-height",
+@@ -299,6 +305,14 @@ pub fn spotify_embed_volume(percent: u8) -> String {
+    format!("spotify-embed-volume-{percent}")
+ }
+ 
++/// The `tweaks.take` name that plays a person whose volume in a call is at 200%
++/// at `percent` (200 to 1000) instead, and those between 100% and 200% in
++/// proportion, on x86-64 Linux. The last one taken wins.
++#[must_use]
++pub fn voice_boost(percent: u16) -> String {
++   format!("voice-boost-{percent}")
++}
++
+ /// The `tweaks.take` name that plays Discord's own sounds (notifications,
+ /// calls, mutes, not voice or video) at `percent` (0 to 100) of their volume
+ /// on Desktop. The lowest any plugin holds wins.
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index 18720032..01050ecb 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -153,6 +153,8 @@ pub mod voice_controls;
+ #[cfg(desktop_locators)]
+ pub mod voice_join;
+ #[cfg(desktop_locators)]
++pub mod voice_boost;
++#[cfg(desktop_locators)]
+ pub mod voice_settings;
+ #[cfg(desktop_locators)]
+ pub mod fixed_color;
+@@ -1150,7 +1152,9 @@ pub const LOCATORS: &[Locator] = &[
+       families: DESKTOP,
+       run:      |ix| {
+          on_profiles_target(ix, || {
+-            always_trust::always_trust(ix).map(|found| format!("{found:x?}"))
++            let links = always_trust::always_trust(ix)?;
++            let files = always_trust::runs_code(ix)?;
++            Ok(format!("{links:x?}, files @ {files:#x}"))
+          })
+       },
+    },
+diff --git a/crates/sigs/src/locate/always_trust.rs b/crates/sigs/src/locate/always_trust.rs
+index 45c42a96..a61baaf1 100644
+--- a/crates/sigs/src/locate/always_trust.rs
++++ b/crates/sigs/src/locate/always_trust.rs
+@@ -1,9 +1,11 @@
+ //! Locates Discord's `is_trusted_domain` and `is_trusted_protocol` checks
+-//! called by the `masked-link-confirm` click handler.
++//! called by the `masked-link-confirm` click handler, and its test for files
++//! that can run code.
+ 
+ use crate::{
+    Found,
+    index::Index,
++   one,
+ };
+ 
+ /// The two `MaskedLinkStore` trust predicates:
+@@ -14,6 +16,37 @@ pub struct AlwaysTrust {
+    pub is_trusted_protocol: usize,
+ }
+ 
++/// An extension only the lists of files that can run code have.
++const RUNS: &str = "appref-ms";
++/// The test goes through this many lists, one after the other in data and
++/// taking this many bytes at most.
++const LISTS: usize = 3;
++const LISTS_SIZE: usize = 0x1000;
++
++/// `extern "C" fn(name: *const u8, len: usize) -> bool`, whether a file's name
++/// says it can run code, so its download asks first.
++pub fn runs_code(ix: &Index<'_>) -> Found<usize> {
++   let mut found = Vec::new();
++   for slot in ix.strs() {
++      if slot.len != RUNS.len() || ix.str_of(*slot) != RUNS {
++         continue;
++      }
++      let near = slot.slot.saturating_sub(LISTS_SIZE)..slot.slot + LISTS_SIZE;
++      for (site, _) in ix.loads_of(near.clone()) {
++         let Some(func) = ix.function(site) else {
++            continue;
++         };
++         let lists = func.loads().iter().filter(|at| near.contains(at)).count();
++         if lists == LISTS && func.calls().len() <= LISTS {
++            found.push(func.start);
++         }
++      }
++   }
++   found.sort_unstable();
++   found.dedup();
++   one("test for files that run code", &found)
++}
++
+ fn callees(ix: &Index<'_>, func_addr: usize) -> Vec<usize> {
+    ix.function(func_addr)
+       .map(|f| f.calls())
+diff --git a/crates/sigs/src/locate/voice_boost.rs b/crates/sigs/src/locate/voice_boost.rs
+new file mode 100644
+index 00000000..37665b99
+--- /dev/null
++++ b/crates/sigs/src/locate/voice_boost.rs
+@@ -0,0 +1,106 @@
++//! Where Discord's audio library is told how loud one person is, on x86-64
++//! Linux: `libdiscord_media_core.so`, not Discord's own binary.
++//!
++//! The library caps a person's volume at twice its own level, then hands it on
++//! through two pointers. One sets it on audio that already plays, the other
++//! starts a person's audio with it.
++
++use phoenix_hook::{
++   image::Image,
++   pattern::Pattern,
++};
++
++use crate::Found;
++
++/// The most a person's volume can be before the pointers see it.
++const CAP: f32 = 2.0;
++/// The furthest the start of a person's audio lies from its cap.
++const CAP_REACH: usize = 0xE0;
++
++/// The pointers the audio library calls with one person's volume in `xmm0`.
++#[derive(Clone, Copy, Debug)]
++pub struct VoiceBoost {
++   /// Holds `set(source, volume)`.
++   pub set:   usize,
++   /// Holds `start(out, mixer, flag, decoder, source, muted, volume) -> out`.
++   pub start: usize,
++}
++
++/// Both pointers in the audio library's `image`.
++pub fn voice_boost(image: &Image<'_>) -> Found<VoiceBoost> {
++   // minss xmm0, xmm1; add rdi, 0x40; call [rip + set]
++   const SET: Pattern = Pattern::new("F3 0F 5D C1 48 83 C7 40 FF 15 ?? ?? ?? ??");
++   // xorps xmm1, xmm1; maxss xmm0, xmm1; movss [rdi + a], xmm0;
++   // mulss xmm0, [rdi + b]; movss [rdi + c], xmm0; ret
++   const SETTER: Pattern = Pattern::new(
++      "0F 57 C9 F3 0F 5F C1 F3 0F 11 87 ?? ?? ?? ?? F3 0F 59 87 ?? ?? ?? ?? F3 0F 11 87 ?? ?? ?? \
++       ?? C3",
++   );
++   const SETTER_LEN: usize = 32;
++   // movzx edx, [rsp + a]; movzx r9d, cl; lea r8, [rip + b]; lea rdi, [rsp + c];
++   // mov rsi, rbx; mov rcx, rax; call [rip + start]
++   const START: Pattern = Pattern::new(
++      "0F B6 54 24 ?? 44 0F B6 C9 4C 8D 05 ?? ?? ?? ?? 48 8D BC 24 ?? ?? ?? ?? 48 89 DE 48 89 C1 \
++       FF 15 ?? ?? ?? ??",
++   );
++
++   let set = image
++      .scan(SET)
++      .into_iter()
++      .filter(|&at| capped(image, at))
++      .filter_map(|at| relative(image, at + 10))
++      .filter(|&slot| {
++         image
++            .read_usize(slot)
++            .and_then(|setter| image.read(setter, SETTER_LEN))
++            .is_some_and(|code| SETTER.find_in(code).as_slice() == [0])
++      })
++      .collect::<Vec<_>>();
++   let start = image
++      .scan(START)
++      .into_iter()
++      .filter(|&at| (at.saturating_sub(CAP_REACH)..at).any(|cap| capped(image, cap)))
++      .filter_map(|at| relative(image, at + 32))
++      .filter(|&slot| image.read_usize(slot).is_some_and(|to| image.is_code(to)))
++      .collect::<Vec<_>>();
++   Ok(VoiceBoost {
++      set:   crate::only(set, "voice boost: volume setter")?,
++      start: crate::only(start, "voice boost: audio start")?,
++   })
++}
++
++/// Whether `minss xmm0, xmm1` at `at` caps a volume `movss` loaded just before.
++fn capped(image: &Image<'_>, at: usize) -> bool {
++   let load = || {
++      let start = at.checked_sub(8)?;
++      let code = image.read(start, 12)?;
++      (code[..4] == [0xF3, 0x0F, 0x10, 0x05] && code[8..] == [0xF3, 0x0F, 0x5D, 0xC1])
++         .then(|| relative(image, start + 4))?
++   };
++   load().and_then(|cap| image.read(cap, 4)) == Some(CAP.to_le_bytes().as_slice())
++}
++
++/// What the 32-bit displacement at `field`, which ends its instruction, names.
++fn relative(image: &Image<'_>, field: usize) -> Option<usize> {
++   let distance = i32::from_le_bytes(image.read(field, 4)?.try_into().ok()?);
++   field.checked_add(4)?.checked_add_signed(distance as isize)
++}
++
++#[cfg(all(test, feature = "file"))]
++mod tests {
++   use super::voice_boost;
++   use crate::file::BinaryFile;
++
++   /// Reads the library `SUNBIRD_MEDIA_CORE` names, since `sigscan` only checks
++   /// Discord's own binary.
++   #[test]
++   #[ignore = "needs SUNBIRD_MEDIA_CORE"]
++   fn finds_both_pointers() {
++      let path = std::env::var("SUNBIRD_MEDIA_CORE").expect("SUNBIRD_MEDIA_CORE");
++      let data = std::fs::read(&path).expect("the library");
++      let file = BinaryFile::parse(&path, &data).expect("an ELF file");
++      let found = voice_boost(file.image()).expect("both pointers");
++      println!("{found:#x?}");
++      assert_ne!(found.set, found.start);
++   }
++}
+diff --git a/plugins/Cargo.lock b/plugins/Cargo.lock
+index 418ec184..84ffbca3 100644
+--- a/plugins/Cargo.lock
++++ b/plugins/Cargo.lock
+@@ -36,6 +36,13 @@ dependencies = [
+  "sunbird-sdk",
+ ]
+ 
++[[package]]
++name = "always-trust"
++version = "1.0.0"
++dependencies = [
++ "sunbird-sdk",
++]
++
+ [[package]]
+ name = "anonymise-file-names"
+ version = "1.2.0"
+@@ -981,6 +988,13 @@ dependencies = [
+  "sunbird-sdk",
+ ]
+ 
++[[package]]
++name = "volume-booster"
++version = "1.0.0"
++dependencies = [
++ "sunbird-sdk",
++]
++
+ [[package]]
+ name = "wasm-encoder"
+ version = "0.264.0"
+diff --git a/plugins/Cargo.toml b/plugins/Cargo.toml
+index e46ed7e9..a54df39f 100644
+--- a/plugins/Cargo.toml
++++ b/plugins/Cargo.toml
+@@ -4,6 +4,7 @@ members  = [
+   "always-animate",
+   "always-expand-roles",
+   "always-super",
++  "always-trust",
+   "anonymise-file-names",
+   "audio-spectrum",
+   "auto-dnd-while-playing",
+@@ -105,6 +106,7 @@ members  = [
+   "view-raw",
+   "voice-indicator",
+   "voice-message-button",
++  "volume-booster",
+   "who-reacted",
+ ]
+ resolver = "3"
+diff --git a/plugins/always-trust/Cargo.toml b/plugins/always-trust/Cargo.toml
+new file mode 100644
+index 00000000..9687f519
+--- /dev/null
++++ b/plugins/always-trust/Cargo.toml
+@@ -0,0 +1,11 @@
++[package]
++name              = "always-trust"
++version           = "1.0.0"
++edition.workspace = true
++publish.workspace = true
++
++[lib]
++crate-type = [ "cdylib" ]
++
++[dependencies]
++sunbird-sdk = { workspace = true }
+diff --git a/plugins/always-trust/src/lib.rs b/plugins/always-trust/src/lib.rs
+new file mode 100644
+index 00000000..c48b1b77
+--- /dev/null
++++ b/plugins/always-trust/src/lib.rs
+@@ -0,0 +1,37 @@
++//! Opens links and downloads files without asking first, like Vencord's
++//! AlwaysTrust.
++
++#[derive(sunbird_sdk::Settings)]
++#[expect(dead_code, reason = "the host reads these switches itself")]
++struct Options {
++   #[setting(
++      key = "links",
++      title = "Links",
++      description = "Open links to other sites and applications without the \"Leaving Discord\" question",
++      default = true,
++      tweak = TrustLinks
++   )]
++   links: bool,
++   #[setting(
++      key = "files",
++      title = "Files",
++      description = "Download files that can run code without the \"Potential Dangerous Download\" question",
++      default = true,
++      tweak = TrustFiles
++   )]
++   files: bool,
++}
++
++struct AlwaysTrust;
++
++#[sunbird_sdk::plugin(
++   platform: ["windows-x86_64", "linux-x86_64"],
++   settings: Options,
++   grants: [],
++   description: "Opens links and downloads files without asking whether you trust them",
++   version: "1.0.0",
++   author: "zt64 (Vencord AlwaysTrust port)",
++   enabled: false,
++   min_sunbird: "2026.12.31.1755",
++)]
++impl Plugin for AlwaysTrust {}
+diff --git a/plugins/volume-booster/Cargo.toml b/plugins/volume-booster/Cargo.toml
+new file mode 100644
+index 00000000..5bc9dd7a
+--- /dev/null
++++ b/plugins/volume-booster/Cargo.toml
+@@ -0,0 +1,11 @@
++[package]
++name              = "volume-booster"
++version           = "1.0.0"
++edition.workspace = true
++publish.workspace = true
++
++[lib]
++crate-type = [ "cdylib" ]
++
++[dependencies]
++sunbird-sdk = { workspace = true }
+diff --git a/plugins/volume-booster/src/lib.rs b/plugins/volume-booster/src/lib.rs
+new file mode 100644
+index 00000000..9e5a9f30
+--- /dev/null
++++ b/plugins/volume-booster/src/lib.rs
+@@ -0,0 +1,67 @@
++//! Lets people in a call play louder than Discord's 200%, a port of
++//! VolumeBooster for Vencord.
++
++use std::cell::RefCell;
++
++use sunbird::plugin::{
++   log::{
++      Level,
++      write,
++   },
++   tweaks::{
++      Held,
++      take,
++   },
++};
++
++#[derive(sunbird_sdk::Settings)]
++struct Options {
++   #[setting(
++      key = "multiplier",
++      title = "Loudest",
++      description = "How many times louder than normal someone plays with their volume slider at \
++                     200%. Up to 100% nothing changes. Someone you already hear changes when you \
++                     move their slider",
++      default = 4.0,
++      min = 2.0,
++      max = 10.0,
++      step = 0.5
++   )]
++   multiplier: f64,
++}
++
++thread_local! {
++   static HELD: RefCell<Option<Held>> = const { RefCell::new(None) };
++}
++
++fn apply(multiplier: f64) {
++   let percent = (multiplier * 100.0).round().clamp(200.0, 1000.0) as u16;
++   match take(&sunbird_sdk::voice_boost(percent)) {
++      // The new hold goes in before the old one drops.
++      Ok(held) => HELD.set(Some(held)),
++      Err(err) => write(Level::Warn, &format!("volume booster: {}", err.name())),
++   }
++}
++
++struct VolumeBooster;
++
++#[sunbird_sdk::plugin(
++   platform: ["linux-x86_64"],
++   settings: Options,
++   grants: [],
++   description: "Turns people and streams in a call up past Discord's 200%",
++   version: "1.0.0",
++   author: "Nuckyz (Vencord VolumeBooster port)",
++   enabled: false,
++   min_sunbird: "2026.12.31.1755",
++)]
++impl Plugin for VolumeBooster {
++   async fn init() -> Result<(), String> {
++      apply(Options::load().multiplier);
++      Ok(())
++   }
++
++   async fn setting_changed(_key: OptionsKey, options: Options) {
++      apply(options.multiplier);
++   }
++}
+-- 
+2.98.0
+
