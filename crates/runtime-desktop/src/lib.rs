@@ -6,6 +6,8 @@
 
 mod accessories;
 #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+mod always_trust;
+#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
 mod animated_images;
 mod app_icon;
 #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -630,6 +632,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
    feature("embed_script", || embed_script::install(&image, &ix));
    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+   feature("always_trust", || always_trust::install(&image, &ix));
    feature("animated_images", || animated_images::install(&image, &ix));
    feature("double_click", || double_click::pane::install(&ix));
    feature("clients", || clients::install(&image, &ix));

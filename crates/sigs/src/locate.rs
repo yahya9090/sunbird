@@ -4,6 +4,8 @@
 #[cfg(desktop_locators)]
 pub mod abi;
 #[cfg(desktop_locators)]
+pub mod always_trust;
+#[cfg(desktop_locators)]
 pub mod animated_images;
 #[cfg(desktop_locators)]
 pub mod autocomplete;
@@ -1081,6 +1083,16 @@ pub const LOCATORS: &[Locator] = &[
       run:      |ix| {
          on_profiles_target(ix, || {
             embed_script::embed_script(ix).map(|found| format!("{found:x?}"))
+         })
+      },
+   },
+   #[cfg(desktop_locators)]
+   Locator {
+      name:     "always trust",
+      families: DESKTOP,
+      run:      |ix| {
+         on_profiles_target(ix, || {
+            always_trust::always_trust(ix).map(|found| format!("{found:x?}"))
          })
       },
    },

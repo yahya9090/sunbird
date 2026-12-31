@@ -1,0 +1,249 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yahya9090 <yahya9090@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 13:32:37 +0300
+Subject: [PATCH] runtime-desktop: add AlwaysTrust link/protocol warning bypass
+
+---
+ crates/runtime-desktop/src/always_trust.rs | 84 +++++++++++++++++++++
+ crates/runtime-desktop/src/lib.rs          |  3 +
+ crates/sigs/src/locate.rs                  | 12 +++
+ crates/sigs/src/locate/always_trust.rs     | 88 ++++++++++++++++++++++
+ 4 files changed, 187 insertions(+)
+ create mode 100644 crates/runtime-desktop/src/always_trust.rs
+ create mode 100644 crates/sigs/src/locate/always_trust.rs
+
+diff --git a/crates/runtime-desktop/src/always_trust.rs b/crates/runtime-desktop/src/always_trust.rs
+new file mode 100644
+index 0000000..b0fafcf
+--- /dev/null
++++ b/crates/runtime-desktop/src/always_trust.rs
+@@ -0,0 +1,84 @@
++//! AlwaysTrust: bypasses Discord's "Leaving Discord" link/protocol warning
++//! modal by returning `true` from `MaskedLinkStore`'s domain and protocol
++//! trust checks (`is_trusted_domain` and `is_trusted_protocol`).
++//!
++//! Enabled by default when compiled into the fork. Set
++//! `SUNBIRD_ALWAYS_TRUST=0` to restore Discord's default warning dialog.
++
++use std::{
++   ffi::c_void,
++   sync::OnceLock,
++};
++
++use phoenix_hook::image::Image;
++
++type IsTrustedFn = unsafe extern "C" fn(*const c_void, *const u8, usize) -> bool;
++
++static ORIG_DOMAIN: OnceLock<IsTrustedFn> = OnceLock::new();
++static ORIG_PROTOCOL: OnceLock<IsTrustedFn> = OnceLock::new();
++
++fn disabled_by_env() -> bool {
++   matches!(
++      std::env::var("SUNBIRD_ALWAYS_TRUST").as_deref(),
++      Ok("0") | Ok("false") | Ok("off")
++   )
++}
++
++unsafe extern "C" fn domain_detour(app: *const c_void, ptr: *const u8, len: usize) -> bool {
++   if !disabled_by_env() {
++      return true;
++   }
++   if let Some(orig) = ORIG_DOMAIN.get() {
++      // SAFETY: forwards original arguments to the located function.
++      return unsafe { orig(app, ptr, len) };
++   }
++   true
++}
++
++unsafe extern "C" fn protocol_detour(app: *const c_void, ptr: *const u8, len: usize) -> bool {
++   if !disabled_by_env() {
++      return true;
++   }
++   if let Some(orig) = ORIG_PROTOCOL.get() {
++      // SAFETY: forwards original arguments to the located function.
++      return unsafe { orig(app, ptr, len) };
++   }
++   true
++}
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::get("always_trust::always_trust", || {
++      phoenix_sigs::locate::always_trust::always_trust(ix)
++   }) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("always trust: {err}");
++         return;
++      },
++   };
++
++   // SAFETY: runs before Discord's threads; detours match the located ABI.
++   if let Some(orig) = unsafe {
++      crate::hook::<IsTrustedFn>(
++         image,
++         found.is_trusted_domain,
++         domain_detour as *const () as usize,
++      )
++   } {
++      let _ = ORIG_DOMAIN.set(orig);
++   }
++   if let Some(orig) = unsafe {
++      crate::hook::<IsTrustedFn>(
++         image,
++         found.is_trusted_protocol,
++         protocol_detour as *const () as usize,
++      )
++   } {
++      let _ = ORIG_PROTOCOL.set(orig);
++   }
++   log::info!(
++      "always trust: hooked domain=0x{:x} protocol=0x{:x}",
++      found.is_trusted_domain,
++      found.is_trusted_protocol
++   );
++}
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index a4f2b55..01ff5b3 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -6,6 +6,8 @@
+ 
+ mod accessories;
+ #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
++mod always_trust;
++#[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+ mod animated_images;
+ mod app_icon;
+ #[cfg(any(x86_desktop, target_os = "macos"))]
+@@ -630,6 +632,7 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
+    feature("embed_script", || embed_script::install(&image, &ix));
+    #[cfg(all(x86_desktop, any(windows, target_os = "linux")))]
++   feature("always_trust", || always_trust::install(&image, &ix));
+    feature("animated_images", || animated_images::install(&image, &ix));
+    feature("double_click", || double_click::pane::install(&ix));
+    feature("clients", || clients::install(&image, &ix));
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index eff1a22..c9d73d1 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -4,6 +4,8 @@
+ #[cfg(desktop_locators)]
+ pub mod abi;
+ #[cfg(desktop_locators)]
++pub mod always_trust;
++#[cfg(desktop_locators)]
+ pub mod animated_images;
+ #[cfg(desktop_locators)]
+ pub mod autocomplete;
+@@ -1074,6 +1076,16 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "always trust",
++      families: DESKTOP,
++      run:      |ix| {
++         on_profiles_target(ix, || {
++            always_trust::always_trust(ix).map(|found| format!("{found:x?}"))
++         })
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "animated images",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/always_trust.rs b/crates/sigs/src/locate/always_trust.rs
+new file mode 100644
+index 0000000..45c42a9
+--- /dev/null
++++ b/crates/sigs/src/locate/always_trust.rs
+@@ -0,0 +1,88 @@
++//! Locates Discord's `is_trusted_domain` and `is_trusted_protocol` checks
++//! called by the `masked-link-confirm` click handler.
++
++use crate::{
++   Found,
++   index::Index,
++};
++
++/// The two `MaskedLinkStore` trust predicates:
++/// `extern "C" fn(app: *const c_void, ptr: *const u8, len: usize) -> bool`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct AlwaysTrust {
++   pub is_trusted_domain:   usize,
++   pub is_trusted_protocol: usize,
++}
++
++fn callees(ix: &Index<'_>, func_addr: usize) -> Vec<usize> {
++   ix.function(func_addr)
++      .map(|f| f.calls())
++      .unwrap_or_default()
++}
++
++pub fn always_trust(ix: &Index<'_>) -> Found<AlwaysTrust> {
++   let mut candidates = Vec::new();
++   for hit in ix.text(b"masked-link-back") {
++      for (site, _) in ix.loads_of(hit..hit + 1) {
++         let Some(func) = ix.function(site) else {
++            continue;
++         };
++         // Skip the large dialog render function (`0x11f0cfb3`, ~5 KB); the
++         // click handler (`0x11e9a941`) is compact (< 2 KB).
++         if func.end.saturating_sub(func.start) >= 2000 {
++            continue;
++         }
++         if !candidates.contains(&func.start) {
++            candidates.push(func.start);
++         }
++      }
++   }
++
++   for handler in candidates {
++      // Find the two ~98-byte trust_protocol / trust_domain helpers called by
++      // `masked-link-confirm`. Each makes 3 calls:
++      //   0: is_trusted_{protocol,domain}
++      //   1: normalize_{protocol,domain}
++      //   2: store_insert
++      let mut trust_helpers: Vec<(usize, Vec<usize>)> = Vec::new();
++      for callee in callees(ix, handler) {
++         if trust_helpers.iter().any(|(c, _)| *c == callee) {
++            continue;
++         }
++         let Some(cf) = ix.function(callee) else {
++            continue;
++         };
++         let len = cf.end.saturating_sub(cf.start);
++         if !(64..=160).contains(&len) {
++            continue;
++         }
++         let inner = callees(ix, callee);
++         if inner.len() == 3 {
++            trust_helpers.push((callee, inner));
++         }
++      }
++
++      if trust_helpers.len() >= 2 {
++         // `is_trusted_protocol` also calls `normalize_protocol` (inner[1]),
++         // distinguishing the protocol/domain pair cleanly from unrelated helpers.
++         for (i, (_, proto_inner)) in trust_helpers.iter().enumerate() {
++            let proto_pred = proto_inner[0];
++            let proto_norm = proto_inner[1];
++            if !callees(ix, proto_pred).contains(&proto_norm) {
++               continue;
++            }
++            for (j, (_, dom_inner)) in trust_helpers.iter().enumerate() {
++               if i == j {
++                  continue;
++               }
++               return Ok(AlwaysTrust {
++                  is_trusted_protocol: proto_pred,
++                  is_trusted_domain:   dom_inner[0],
++               });
++            }
++         }
++      }
++   }
++
++   Err("masked-link trust predicates not found".into())
++}
