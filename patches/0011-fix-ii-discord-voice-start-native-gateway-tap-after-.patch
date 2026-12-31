@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yahya9090 <yahya9090@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 14:39:06 +0300
+Subject: [PATCH] fix(ii-discord-voice): start native gateway tap after
+ registry init
+
+---
+ crates/runtime-desktop/src/ii_discord_voice.rs | 4 +---
+ crates/runtime-desktop/src/lib.rs              | 4 ++--
+ crates/runtime/src/gateway.rs                  | 3 +++
+ 3 files changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/ii_discord_voice.rs b/crates/runtime-desktop/src/ii_discord_voice.rs
+index 144cb31..acc9ec7 100644
+--- a/crates/runtime-desktop/src/ii_discord_voice.rs
++++ b/crates/runtime-desktop/src/ii_discord_voice.rs
+@@ -62,7 +62,6 @@ struct UserInfo {
+ 
+ #[derive(Clone, Default)]
+ struct ChannelInfo {
+-   id:       String,
+    name:     String,
+    guild_id: String,
+    kind:     u64,
+@@ -185,9 +184,8 @@ fn record_channel(st: &mut VoiceState, c: &Value, fallback_guild: &str) {
+    };
+    let kind = c.get("type").and_then(Value::as_u64).unwrap_or(0);
+    st.channels.insert(
+-      id.clone(),
++      id,
+       ChannelInfo {
+-         id,
+          name,
+          guild_id,
+          kind,
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index 01ff5b3..ec27c63 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -639,8 +639,6 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+    feature("user_settings", || user_settings::install(&ix));
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+    feature("voice", || voice::install(&ix));
+-   #[cfg(target_os = "linux")]
+-   ii_discord_voice::start();
+    #[cfg(all(windows, x86_desktop))]
+    feature("go_live_controls", || stream_source::install(&ix));
+    #[cfg(any(x86_desktop, target_os = "macos"))]
+@@ -779,6 +777,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+       // Before the direct-call hooks: READY is found from the handler's first
+       // call, which reads as the hook's jump once the handler is hooked.
+       feature("ready", || ready::install(&image, &ix));
++      #[cfg(target_os = "linux")]
++      ii_discord_voice::start();
+       #[cfg(arm64_desktop)]
+       feature("direct_calls", || route_direct_calls(&image));
+       discord::install(&image, &ix);
+diff --git a/crates/runtime/src/gateway.rs b/crates/runtime/src/gateway.rs
+index fb76a81..f63fa9a 100644
+--- a/crates/runtime/src/gateway.rs
++++ b/crates/runtime/src/gateway.rs
+@@ -943,11 +943,14 @@ static NATIVE_TAP: OnceLock<fn(&str, &str)> = OnceLock::new();
+ /// Registers a single native observer callback for the named gateway events.
+ pub fn set_native_tap(tap: fn(&str, &str), events: &[&str]) {
+    let _ = NATIVE_TAP.set(tap);
++   let mut hooked = 0usize;
+    for name in events {
+       if let Some(id) = event(name) {
+          install(id, Owner::Native);
++         hooked += 1;
+       }
+    }
++   log::info!("gateway native tap: registered {hooked}/{} events", events.len());
+ }
+ 
+ impl Owner {
