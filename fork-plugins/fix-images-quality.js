@@ -1,12 +1,13 @@
 // @description Upgrades media.discordapp.net image links to full-quality cdn.discordapp.com originals
-// @version 1.0.0
+// @version 1.0.1
 // @author Ritmada (Equicord FixImagesQuality port)
 // @permissions gateway
 
 const settings = phoenix.settings.define({
   stripResize: {
     type: "switch",
-    label: "Strip resize parameters (width/height/quality)",
+    title: "Strip resize parameters",
+    description: "Drops width, height, quality and format from image links",
     default: true,
   },
 });
@@ -47,13 +48,13 @@ function patchMessage(msg) {
   }
 }
 
-phoenix.hook(phoenix.gateway.MESSAGE_CREATE, {
+phoenix.hook(phoenix.gateway.messageCreate, {
   before(payload) {
     patchMessage(payload);
   },
 });
 
-phoenix.hook(phoenix.gateway.MESSAGE_UPDATE, {
+phoenix.hook(phoenix.gateway.messageUpdate, {
   before(payload) {
     patchMessage(payload);
   },

@@ -1,5 +1,5 @@
 // @description Jump to the first message, latest message, or a specific message ID/link in the current channel
-// @version 1.0.0
+// @version 1.1.0
 // @author Ritmada (Equicord JumpTo port)
 // @permissions discord
 
@@ -8,17 +8,15 @@ async function guildOf(channelId) {
   return res.ok ? (res.json()?.guild_id ?? "@me") : "@me";
 }
 
-async function openMessage(guildId, channelId, messageId) {
-  const link = `https://discord.com/channels/${guildId}/${channelId}/${messageId}`;
-  const pick = await phoenix.ui.showSheet({
-    title: "Jump to message",
-    text: link,
-    options: ["Open link", "Copy link"],
-  });
-  if (pick === 0) phoenix.ui.openUrl?.(link);
-  if (pick === 1) {
-    phoenix.ui.copy(link);
-    phoenix.ui.toast("Link copied");
+function openMessage(guildId, channelId, messageId) {
+  const path = `${guildId}/${channelId}/${messageId}`;
+  try {
+    // Discord's own handler brings the message up in the running client.
+    phoenix.ui.openUrl(`discord://-/channels/${path}`);
+  } catch (err) {
+    phoenix.log.warn(`jump-to: ${err}`);
+    phoenix.ui.copy(`https://discord.com/channels/${path}`);
+    phoenix.ui.toast("Couldn't jump there, link copied");
   }
 }
 
@@ -33,9 +31,9 @@ phoenix.commands.register({
       return;
     }
 
-    const linkMatch = raw.match(/discord\.com\/channels\/(@me|\d+)\/(\d+)\/(\d+)/);
+    const linkMatch = raw.match(/discord(?:app)?\.com\/channels\/(@me|\d+)\/(\d+)\/(\d+)/);
     if (linkMatch) {
-      await openMessage(linkMatch[1], linkMatch[2], linkMatch[3]);
+      openMessage(linkMatch[1], linkMatch[2], linkMatch[3]);
       return;
     }
 
@@ -48,7 +46,7 @@ phoenix.commands.register({
         phoenix.ui.toast("Could not find first message");
         return;
       }
-      await openMessage(guildId, ctx.channelId, msg.id);
+      openMessage(guildId, ctx.channelId, msg.id);
       return;
     }
 
@@ -59,7 +57,7 @@ phoenix.commands.register({
         phoenix.ui.toast("Could not find latest message");
         return;
       }
-      await openMessage(guildId, ctx.channelId, msg.id);
+      openMessage(guildId, ctx.channelId, msg.id);
       return;
     }
 
@@ -68,6 +66,6 @@ phoenix.commands.register({
       ctx.reply("Usage: /jumpto first | last | <messageId or link>");
       return;
     }
-    await openMessage(guildId, ctx.channelId, id);
+    openMessage(guildId, ctx.channelId, id);
   },
 });

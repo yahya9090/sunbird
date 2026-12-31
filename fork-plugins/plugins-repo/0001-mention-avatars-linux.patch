@@ -1,0 +1,156 @@
+diff --git a/mention-avatars/native/.cargo/config.toml b/mention-avatars/native/.cargo/config.toml
+deleted file mode 100644
+index 778d9ad..0000000
+--- a/mention-avatars/native/.cargo/config.toml
++++ /dev/null
+@@ -1,5 +0,0 @@
+-# The plugins' config one folder up builds wasm; this library runs in Discord.
+-# Its `[unstable] build-std` only applies on nightly, so build with stable:
+-#   cargo +stable build --release
+-[build]
+-target = "aarch64-apple-darwin"
+diff --git a/mention-avatars/native/Cargo.lock b/mention-avatars/native/Cargo.lock
+index ebc25a6..ea1e3c7 100644
+--- a/mention-avatars/native/Cargo.lock
++++ b/mention-avatars/native/Cargo.lock
+@@ -87,8 +87,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "phoenix-hook"
+-version = "0.7.1"
+-source = "git+https://github.com/sunbird-tools/sunbird?rev=ad03d8db1b5c075e0254d4c4a801d752c4f7d028#ad03d8db1b5c075e0254d4c4a801d752c4f7d028"
++version = "0.9.0"
+ dependencies = [
+  "flub",
+  "iced-x86",
+@@ -99,8 +98,7 @@ dependencies = [
+ 
+ [[package]]
+ name = "phoenix-sigs"
+-version = "0.7.1"
+-source = "git+https://github.com/sunbird-tools/sunbird?rev=ad03d8db1b5c075e0254d4c4a801d752c4f7d028#ad03d8db1b5c075e0254d4c4a801d752c4f7d028"
++version = "0.9.0"
+ dependencies = [
+  "flub",
+  "iced-x86",
+diff --git a/mention-avatars/native/Cargo.toml b/mention-avatars/native/Cargo.toml
+index dc879ae..1fa2df3 100644
+--- a/mention-avatars/native/Cargo.toml
++++ b/mention-avatars/native/Cargo.toml
+@@ -10,16 +10,16 @@ publish = false
+ [lib]
+ crate-type = [ "cdylib" ]
+ 
+-[target.'cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(windows, target_arch = "x86_64")))'.dependencies]
++[target.'cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(windows, target_arch = "x86_64"), all(target_os = "linux", target_arch = "x86_64")))'.dependencies]
+ serde      = { features = [ "derive" ], version = "1" }
+ serde_json = "1"
+ # Sunbird's index and image readers, the same crates its locators use.
+-phoenix-hook = { git = "https://github.com/sunbird-tools/sunbird", rev = "ad03d8db1b5c075e0254d4c4a801d752c4f7d028" }
+-phoenix-sigs = { git = "https://github.com/sunbird-tools/sunbird", rev = "ad03d8db1b5c075e0254d4c4a801d752c4f7d028" }
++phoenix-hook = { path = "../../../sunbird/crates/hook" }
++phoenix-sigs = { path = "../../../sunbird/crates/sigs" }
+ 
+ # `file` reads a Discord executable from disk for the locator check in `src/locate.rs`.
+-[target.'cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(windows, target_arch = "x86_64")))'.dev-dependencies]
+-phoenix-sigs = { features = [ "file" ], git = "https://github.com/sunbird-tools/sunbird", rev = "ad03d8db1b5c075e0254d4c4a801d752c4f7d028" }
++[target.'cfg(any(all(target_os = "macos", target_arch = "aarch64"), all(windows, target_arch = "x86_64"), all(target_os = "linux", target_arch = "x86_64")))'.dev-dependencies]
++phoenix-sigs = { features = [ "file" ], path = "../../../sunbird/crates/sigs" }
+ 
+ [profile.release]
+ codegen-units = 1
+diff --git a/mention-avatars/native/src/lib.rs b/mention-avatars/native/src/lib.rs
+index 59a48b2..b628faa 100644
+--- a/mention-avatars/native/src/lib.rs
++++ b/mention-avatars/native/src/lib.rs
+@@ -8,7 +8,8 @@
+ 
+ #![cfg(any(
+    all(target_os = "macos", target_arch = "aarch64"),
+-   all(windows, target_arch = "x86_64")
++   all(windows, target_arch = "x86_64"),
++   all(target_os = "linux", target_arch = "x86_64")
+ ))]
+ 
+ mod icons;
+diff --git a/mention-avatars/native/src/locate.rs b/mention-avatars/native/src/locate.rs
+index f3fe58a..6ca0904 100644
+--- a/mention-avatars/native/src/locate.rs
++++ b/mention-avatars/native/src/locate.rs
+@@ -76,7 +76,13 @@ fn emoji(ix: &Index<'_>) -> Result<usize, String> {
+          let scale = match ix.isa {
+             Isa::Thumb2 => false,
+             Isa::Aarch64 => bytes(ix, step) == 0x1E200900u32.to_le_bytes(),
+-            Isa::X86_64 { .. } => matches!(bytes(ix, step), [0xF3, 0x0F, 0x59, 0xC0..=0xC7]),
++            Isa::X86_64 { win64: true } => {
++               matches!(bytes(ix, step), [0xF3, 0x0F, 0x59, 0xC0..=0xC7])
++            },
++            // `mulss xmm0, [rsp + n]`: System V keeps the scale on the stack.
++            Isa::X86_64 { win64: false } => {
++               matches!(bytes(ix, step), [0xF3, 0x0F, 0x59, 0x44, 0x24, _])
++            },
+          };
+          if !scale {
+             continue;
+@@ -92,7 +98,16 @@ fn emoji(ix: &Index<'_>) -> Result<usize, String> {
+                      offset: 8,
+                   }) && (j == i + 4 || (j == i + 3 && matches!(steps[i + 2].op, Op::Call(_))))
+                },
+-               Isa::X86_64 { .. } => {
++               // System V passes the size in xmm0, where the scale left it, so only
++               // the result's address and the slice are set before the call. The
++               // result's tag is then compared with -1.
++               Isa::X86_64 { win64: false } => {
++                  j == i + 4
++                     && steps.iter().skip(j + 1).take(2).any(|s| {
++                        matches!(bytes(ix, s), [0x48, 0x83, 0x38..=0x3F, 0xFF])
++                     })
++               },
++               Isa::X86_64 { win64: true } => {
+                   bytes(ix, &steps[j - 1]) == [0x0F, 0x28, 0xD8]
+                      && steps
+                         .get(j + 1)
+@@ -232,6 +247,8 @@ mod tests {
+       let file = phoenix_sigs::file::BinaryFile::parse(&path, &data).unwrap();
+       let isa = if data.starts_with(b"MZ") {
+          Isa::X86_64 { win64: true }
++      } else if data.starts_with(b"\x7fELF") {
++         Isa::X86_64 { win64: false }
+       } else {
+          Isa::Aarch64
+       };
+diff --git a/mention-avatars/src/lib.rs b/mention-avatars/src/lib.rs
+index f1d5455..322f7ca 100644
+--- a/mention-avatars/src/lib.rs
++++ b/mention-avatars/src/lib.rs
+@@ -58,6 +58,10 @@ const MACOS: Option<(&str, &str)> = pinned(
+    option_env!("MENTION_AVATARS_NATIVE_MACOS_ARM64_URL"),
+    option_env!("MENTION_AVATARS_NATIVE_MACOS_ARM64_SHA256"),
+ );
++const LINUX: Option<(&str, &str)> = pinned(
++   option_env!("MENTION_AVATARS_NATIVE_LINUX_X86_64_URL"),
++   option_env!("MENTION_AVATARS_NATIVE_LINUX_X86_64_SHA256"),
++);
+ 
+ const fn pinned(
+    url: Option<&'static str>,
+@@ -286,9 +290,9 @@ struct MentionAvatars;
+    tags: Hook,
+    grants: [gateway, discord_read, native],
+    description: "Shows avatars in user mentions and role icons in role mentions",
+-   version: "0.1.1",
++   version: "0.1.2",
+    author: "Ven, SerStars (Vencord)",
+-   platform: ["windows-x86_64","macos-arm64"],
++   platform: ["windows-x86_64","macos-arm64","linux-x86_64"],
+    min_sunbird: "2026.12.06.2239",
+    warning: "Downloads and runs native code inside Discord to draw avatars and role icons in mentions",
+ )]
+@@ -297,6 +301,7 @@ impl Plugin for MentionAvatars {
+       let (url, sha256) = match running_on() {
+          Platform::Windows => WINDOWS,
+          Platform::Macos => MACOS,
++         Platform::Linux => LINUX,
+          _ => None,
+       }
+       .ok_or("no native library for this platform in this build")?;

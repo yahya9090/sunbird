@@ -1,5 +1,5 @@
 // @description Fixes broken/weird image file extensions (.jfif, .jpeg_large, .png_large, etc.) on outgoing uploads
-// @version 1.0.0
+// @version 1.0.1
 // @author Ritmada (Equicord FixFileExtensions port)
 // @permissions discord
 
@@ -28,7 +28,7 @@ function fixName(name) {
 }
 
 const off = phoenix.discord.onRequest(
-  { method: "POST", path: "/channels/*/attachments" },
+  { method: "POST", pathPrefix: "/channels/", pathSuffix: "/attachments" },
   (req) => {
     if (!req.body) return;
     try {

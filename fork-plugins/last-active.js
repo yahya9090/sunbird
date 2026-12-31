@@ -1,5 +1,5 @@
 // @description Finds someone's last message in this server or DM: user menu on desktop, or /lastactive @user anywhere (port of Equicord's LastActive)
-// @version 1.0.0
+// @version 1.1.0
 // @author zerobun (PR #572)
 // @permissions discord
 
@@ -31,13 +31,15 @@ async function show(userId, channelId) {
     return;
   }
   const { message: m, guildId } = hit;
-  const link = `https://discord.com/channels/${guildId ?? "@me"}/${m.channel_id}/${m.id}`;
+  const path = `${guildId ?? "@me"}/${m.channel_id}/${m.id}`;
+  const link = `https://discord.com/channels/${path}`;
   const pick = await phoenix.ui.showSheet({
     title: `Last message by ${m.author?.global_name || m.author?.username}`,
     text: `${new Date(m.timestamp).toLocaleString()}  in <#${m.channel_id}>\n\n${m.content || "(no text)"}\n\n${link}`,
-    options: ["Copy link"],
+    options: ["Jump to message", "Copy link"],
   });
-  if (pick === 0) {
+  if (pick === 0) phoenix.ui.openUrl(`discord://-/channels/${path}`);
+  if (pick === 1) {
     phoenix.ui.copy(link);
     phoenix.ui.toast("Link copied");
   }

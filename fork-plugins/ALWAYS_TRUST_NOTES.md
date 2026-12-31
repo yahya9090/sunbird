@@ -1,6 +1,6 @@
 # AlwaysTrust binary seam notes (`discord-phoenix` 2026-12-11 / build 693288)
 
-Verified via `sigscan` on Linux x86_64 `/home/danc/.local/opt/discord-phoenix/bin/discord-phoenix`:
+Verified via `sigscan` on Linux x86_64 `~/.local/opt/discord-phoenix/bin/discord-phoenix`:
 
 ## Dialog / alert strings
 - `MASKED_LINK_ALERT_V2_HEADER`: string at `0x492ca83`, single load at `0x121a165c` (`fn 0x121a0773` + `0xee9`, 12306 bytes — overlay/modal dispatcher, 1 caller `0x11e98df9`).

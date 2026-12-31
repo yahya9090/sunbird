@@ -5,11 +5,11 @@ Preserved automatically by `.github/workflows/sync-upstream.yml` whenever `upstr
 
 ## Pure-JS plugins (`fork-plugins/*.js`)
 Copy any file into `~/.local/share/discord-phoenix/sunbird/plugins/` or install via **Settings → Sunbird → Plugins → + File / + URL**:
-- `better-ban-reasons.js` — `/ban @user [reason]` with preset sheet + `X-Audit-Log-Reason`
+- `better-ban-reasons.js` — `/ban` and a "Ban with reason…" user menu row, with preset reasons + `X-Audit-Log-Reason`
 - `fix-file-extensions.js` — rewrites `.jfif`/`.jpe`/`*_large` on `POST /channels/*/attachments`
 - `fix-images-quality.js` — upgrades `media.discordapp.net` → `cdn.discordapp.com`
 - `github-repos.js` — `/github <username>` repo lookup
-- `jump-to.js` — `/jumpto first | last | <messageId|link>`
+- `jump-to.js` — `/jumpto first | last | <messageId|link>`, jumps in the running client
 - `last-active.js` — ported from PR `#572` (closed/abandoned batch)
 
 ## Runtime patch stack (`patches/*.patch`)
@@ -20,14 +20,18 @@ Copy any file into `~/.local/share/discord-phoenix/sunbird/plugins/` or install 
 - `0005-plugins-add-ignore-activities.patch` — PR `#1040`
 - `0006-update-point-in-app-updater-loader-version.json-at-f.patch` — fork in-app updater
 - `0007-runtime-desktop-add-isolated-iiDiscordVoice-Unix-soc.patch` — Linux Unix-socket bridge for Quickshell/II (`$XDG_RUNTIME_DIR/ii-discord-voice-vencord.sock`)
+- `0008` to `0013` — AlwaysTrust, read-all icon, the live iiDiscordVoice bridge, slider locator
+- `0014` on — real push to talk, per-user volume and speaking in the bridge, release workflow fix
+
+## Patches for sunbird-tools/plugins (`fork-plugins/plugins-repo/*.patch`)
+- `0001-mention-avatars-linux.patch` — Linux x86_64 port. Its native library is an asset of the
+  `mention-avatars-linux-v0.1.1` release; `agents.md` says how to build and pack it
 
 ## Not yet ported (require native Linux hooks / binary locators or rebase)
-- `mention-avatars` (native `.dll`/`.dylib` only; needs Linux x86_64 `.so`)
-- `VolumeBooster` (PR `#762`, Windows-only)
+- `VolumeBooster` above 200% (PR `#762`, Windows-only; see `VOLUME_BOOSTER_NOTES.md`)
 - `ForceOwnerCrown` (PR `#940`, Windows x64 locator)
 - `FileUpload` (PR `#995`, 59-file stale PR needing rebase)
-- `MusicRichPresence` (PR `#780`, stale `set-activity` WIT + `activity.rs`) & `CustomRPC`
-- `AlwaysTrust` (requires binary locator for Discord's native link-warning modal)
+- `CustomRPC` (`custom-rpc.py` stands in); `MusicRichPresence` (PR `#780`) is skipped on purpose
 - `LimitlessScreenshare` (partially covered by `stream-codec-selector`)
 - `ExpressionManager`, `LoadingQuotes`, `LoginWithQR` (native Discord UI surfaces)
 - `DisableDeepLinks`, `EquibopStreamFixes` (Electron/Equibop-only, N/A on `discord-phoenix`)
