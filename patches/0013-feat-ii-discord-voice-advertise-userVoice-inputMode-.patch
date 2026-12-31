@@ -1,0 +1,174 @@
+From 5dfdd7ab97ba95346057a6ac07b7338d01eed6c1 Mon Sep 17 00:00:00 2001
+From: yahya9090 <yahya9090@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 15:56:41 +0300
+Subject: [PATCH] feat(ii-discord-voice): advertise userVoice, inputMode,
+ messageNotices and persist inputMode
+
+---
+ .../runtime-desktop/src/ii_discord_voice.rs   | 107 +++++++++++++++++-
+ 1 file changed, 103 insertions(+), 4 deletions(-)
+
+diff --git a/crates/runtime-desktop/src/ii_discord_voice.rs b/crates/runtime-desktop/src/ii_discord_voice.rs
+index acc9ec7..62d1eed 100644
+--- a/crates/runtime-desktop/src/ii_discord_voice.rs
++++ b/crates/runtime-desktop/src/ii_discord_voice.rs
+@@ -51,6 +51,7 @@ const EVENTS: &[&str] = &[
+    "VOICE_STATE_UPDATE_BATCH",
+    "MESSAGE_CREATE",
+ ];
++const FEATURES: &[&str] = &["userVoice", "inputMode", "messageNotices"];
+ 
+ #[derive(Clone, Default)]
+ struct UserInfo {
+@@ -83,10 +84,74 @@ struct VoiceState {
+    channels:       HashMap<String, ChannelInfo>,
+    nicks:          HashMap<(String, String), String>, // (guild_id, user_id) -> nick
+    voice_by_user:  HashMap<String, VoiceEntry>,
++   user_volumes:   HashMap<String, u32>,
++   user_mutes:     HashMap<String, bool>,
++   input_mode:     String,
+    current_mute:   bool,
+    current_deaf:   bool,
+ }
+ 
++fn device_prefs_path() -> Option<PathBuf> {
++   let home = std::env::var_os("HOME")?;
++   Some(PathBuf::from(home).join(".local/share/discord-phoenix/device_prefs.json"))
++}
++
++fn read_input_mode() -> String {
++   let Some(path) = device_prefs_path() else {
++      return "VOICE_ACTIVITY".to_owned();
++   };
++   let Ok(raw) = std::fs::read_to_string(path) else {
++      return "VOICE_ACTIVITY".to_owned();
++   };
++   let Ok(root) = serde_json::from_str::<Value>(&raw) else {
++      return "VOICE_ACTIVITY".to_owned();
++   };
++   let ptt = root
++      .get("desktop.voice")
++      .and_then(Value::as_str)
++      .and_then(|s| serde_json::from_str::<Value>(s).ok())
++      .and_then(|v| v.get("push_to_talk").and_then(Value::as_bool))
++      .unwrap_or(false);
++   if ptt {
++      "PUSH_TO_TALK".to_owned()
++   } else {
++      "VOICE_ACTIVITY".to_owned()
++   }
++}
++
++fn write_input_mode(mode: &str) {
++   let want_ptt = mode == "PUSH_TO_TALK";
++   let Some(path) = device_prefs_path() else {
++      return;
++   };
++   let Ok(raw) = std::fs::read_to_string(&path) else {
++      return;
++   };
++   let Ok(mut root) = serde_json::from_str::<Value>(&raw) else {
++      return;
++   };
++   let Some(voice_str) = root.get("desktop.voice").and_then(Value::as_str) else {
++      return;
++   };
++   let Ok(mut voice_obj) = serde_json::from_str::<Value>(voice_str) else {
++      return;
++   };
++   if let Some(map) = voice_obj.as_object_mut() {
++      map.insert("push_to_talk".to_owned(), Value::Bool(want_ptt));
++   }
++   if let (Some(root_map), Ok(new_voice)) =
++      (root.as_object_mut(), serde_json::to_string(&voice_obj))
++   {
++      root_map.insert("desktop.voice".to_owned(), Value::String(new_voice));
++      let tmp = path.with_extension("json.ii-tmp");
++      if let Ok(out) = serde_json::to_vec(&root)
++         && std::fs::write(&tmp, out).is_ok()
++      {
++         let _ = std::fs::rename(tmp, path);
++      }
++   }
++}
++
+ enum Outbound {
+    State,
+    Event(String),
+@@ -469,8 +534,8 @@ fn build_state_line() -> String {
+                "mute": e.mute,
+                "deaf": e.deaf,
+                "speaking": false,
+-               "volume": 100,
+-               "localMute": false,
++               "volume": st.user_volumes.get(&e.user_id).copied().unwrap_or(100),
++               "localMute": st.user_mutes.get(&e.user_id).copied().unwrap_or(false),
+             })
+          })
+          .collect();
+@@ -495,19 +560,25 @@ fn build_state_line() -> String {
+       })
+    });
+ 
++   let input_mode = if st.input_mode.is_empty() {
++      read_input_mode()
++   } else {
++      st.input_mode.clone()
++   };
++
+    let payload = json!({
+       "type": "state",
+       "state": {
+          "version": 1,
+          "backend": "vencord",
+          "timestamp": now_ms(),
+-         "features": ["messageNotices"],
++         "features": FEATURES,
+          "user": user_val,
+          "channel": channel_val,
+          "users": users_val,
+          "mute": st.current_mute,
+          "deaf": st.current_deaf,
+-         "inputMode": "",
++         "inputMode": input_mode,
+       }
+    });
+    format!("{payload}\n")
+@@ -537,6 +608,34 @@ fn handle_command(line: &str) {
+    {
+       log::warn!("ii-discord-voice: toggleDeafen failed: {err}");
+    }
++   let mut push_state = false;
++   if let Some(mode) = val.get("inputMode").and_then(Value::as_str)
++      && matches!(mode, "PUSH_TO_TALK" | "VOICE_ACTIVITY")
++   {
++      write_input_mode(mode);
++      if let Ok(mut st) = state_lock().lock() {
++         st.input_mode = mode.to_owned();
++      }
++      push_state = true;
++   }
++   if let Some(uv) = val.get("userVoice").and_then(Value::as_object)
++      && let Some(uid) = uv.get("userId").and_then(Value::as_str)
++      && !uid.is_empty()
++   {
++      if let Ok(mut st) = state_lock().lock() {
++         if let Some(vol) = uv.get("volume").and_then(Value::as_f64) {
++            st.user_volumes
++               .insert(uid.to_owned(), vol.clamp(0.0, 200.0).round() as u32);
++         }
++         if let Some(m) = uv.get("mute").and_then(Value::as_bool) {
++            st.user_mutes.insert(uid.to_owned(), m);
++         }
++      }
++      push_state = true;
++   }
++   if push_state {
++      push(Outbound::State);
++   }
+ }
+ 
+ pub fn start() {
+-- 
+2.98.0
+
