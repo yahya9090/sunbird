@@ -50,6 +50,9 @@ pub const ASSETS: &str = "https://assets.sunbird.tools/";
 /// The released Windows launchers. Google Safe Browsing flagged the whole site
 /// for serving them unsigned, so GitHub serves them until they are signed.
 pub const RELEASES: &str = "https://github.com/sunbird-tools/sunbird/releases/latest/download/";
+/// This fork's release artifacts (loader binary + `version.json`).
+/// Bundled plugins and Discord build metadata still come from [`ASSETS`].
+pub const FORK_RELEASES: &str = "https://github.com/yahya9090/sunbird/releases/latest/download/";
 /// The worker serves `web/discord.json` from main between site releases.
 /// Stable reads it until its archive holds a `discord.json`
 /// ([`discord_builds`]), and stable phones always do
@@ -394,8 +397,9 @@ pub struct DiscordLoader {
 
 impl Site {
    pub(crate) fn fetch() -> Result<Self, String> {
-      let body =
-         crate::fetch::get(&format!("{}version.json", assets())).map_err(|err| err.to_string())?;
+      let body = crate::fetch::get(&format!("{FORK_RELEASES}version.json"))
+         .or_else(|_| crate::fetch::get(&format!("{}version.json", assets())))
+         .map_err(|err| err.to_string())?;
       let mut site: Self =
          serde_json::from_slice(&body).map_err(|err| format!("version.json: {err}"))?;
       site.registry = crate::plugin_registry::fetch();
@@ -976,7 +980,7 @@ pub fn download_verified(asset: &str, magic: &[u8], expected_crc: u32) -> Result
 
 /// [`download_verified`] from the latest GitHub release instead of the site.
 pub fn download_released(asset: &str, magic: &[u8], expected_crc: u32) -> Result<Vec<u8>, String> {
-   let bytes = crate::fetch::get(&format!("{RELEASES}{asset}"))
+   let bytes = crate::fetch::get(&format!("{FORK_RELEASES}{asset}"))
       .map_err(|err| format!("download {asset}: {err}"))?;
    verify_asset(asset, magic, expected_crc, &bytes)?;
    Ok(bytes)
