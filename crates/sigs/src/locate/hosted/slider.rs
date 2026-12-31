@@ -174,9 +174,7 @@ fn shared_candidates(ix: &Index<'_>) -> Vec<usize> {
    for anchor in ANCHORS {
       for hit in ix.text(anchor) {
          for page in ix.loaders(hit..hit + 1) {
-            if !inlined(ix, &page, hit)
-               && let Ok(calls) = calls_from(ix, &page, hit)
-            {
+            if let Ok(calls) = calls_from(ix, &page, hit) {
                candidates.extend(constructors(calls, hit, anchor));
             }
          }
