@@ -6396,6 +6396,37 @@ impl BodyWidth {
 const TRACK_PX: f32 = 6.0;
 const THUMB_PX: f32 = 14.0;
 
+/// How a track and its thumbs are drawn. A theme that makes Discord's tracks
+/// thicker gets the upright handle that goes with one, a gap on both sides.
+#[derive(Clone, Copy)]
+struct Shape {
+   track:  f32,
+   /// The thumb's, which the row is as tall as.
+   height: f32,
+   width:  f32,
+   gap:    f32,
+}
+
+impl Shape {
+   fn now() -> Self {
+      #[cfg(all(target_os = "linux", x86_desktop))]
+      if let Some(track) = crate::slider_track::shown().filter(|&track| track > TRACK_PX) {
+         return Self {
+            track,
+            height: track * 2.0,
+            width: 18.0,
+            gap: 7.0,
+         };
+      }
+      Self {
+         track:  TRACK_PX,
+         height: THUMB_PX,
+         width:  THUMB_PX,
+         gap:    0.0,
+      }
+   }
+}
+
 /// What [`slider_row`] draws, gathered so the two section kinds share it.
 struct SliderRow<'a> {
    page:     u64,
@@ -6485,7 +6516,7 @@ fn slider_row(row: &SliderRow<'_>) -> Option<RawDiv> {
          s.length(s.at.size[0], gpui_px(row.width.px()));
          s.float(s.at.flex_shrink, 0.0);
       }
-      s.length(s.at.size[1], gpui_px(THUMB_PX));
+      s.length(s.at.size[1], gpui_px(Shape::now().height));
    });
    // Where the thumbs travel, half a thumb clear of each end so one at an
    // extreme is not clipped.
@@ -6495,7 +6526,7 @@ fn slider_row(row: &SliderRow<'_>) -> Option<RawDiv> {
       s.length(s.at.inset[0], gpui_px(0.0));
       s.length(s.at.inset[1], gpui_px(THUMB_PX / 2.0));
       s.length(s.at.inset[3], gpui_px(THUMB_PX / 2.0));
-      s.length(s.at.size[1], gpui_px(THUMB_PX));
+      s.length(s.at.size[1], gpui_px(Shape::now().height));
    });
    let (start, span) = if row.shape.range { (low, high - low) } else { (0.0, low) };
    lane = gpui::push_div(lane, rail(0.0, 1.0, false, &pal)?);
@@ -6524,13 +6555,14 @@ fn rail(
    pal: &crate::mana_theme::SunbirdPalette,
 ) -> Option<RawDiv> {
    let mut part = gpui::raw_div()?;
+   let Shape { track, height, .. } = Shape::now();
    gpui::style_div(&mut part, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);
       s.length(s.at.inset[3], gpui::fraction(start.clamp(0.0, 1.0)));
-      s.length(s.at.inset[0], gpui_px((THUMB_PX - TRACK_PX) / 2.0));
+      s.length(s.at.inset[0], gpui_px((height - track) / 2.0));
       s.length(s.at.size[0], gpui::fraction(span.clamp(0.0, 1.0)));
-      s.length(s.at.size[1], gpui_px(TRACK_PX));
-      s.lengths(&s.at.corner_radii, gpui_px(TRACK_PX / 2.0));
+      s.length(s.at.size[1], gpui_px(track));
+      s.lengths(&s.at.corner_radii, gpui_px(track / 2.0));
       s.solid_background(if filled {
          crate::mana_theme::color_to_hsla(pal.accent, None)
       } else {
@@ -6568,19 +6600,25 @@ fn thumb(
       on_slide: Arc::clone(row.on_slide),
    }));
    let mut div = gpui::raw_div()?;
+   let Shape { height, width, gap, .. } = Shape::now();
    gpui::style_div(&mut div, |s| {
       s.set(s.at.position, POSITION_ABSOLUTE);
-      s.length(s.at.inset[3], gpui_px(-THUMB_PX / 2.0));
+      s.length(s.at.inset[3], gpui_px(-width / 2.0));
       s.length(s.at.inset[0], gpui_px(0.0));
-      s.length(s.at.size[0], gpui_px(THUMB_PX));
-      s.length(s.at.size[1], gpui_px(THUMB_PX));
-      s.lengths(&s.at.corner_radii, gpui_px(THUMB_PX / 2.0));
-      s.lengths(&s.at.border_widths, gpui_px(1.0));
-      s.hsla(
-         s.at.border_color,
-         crate::mana_theme::color_to_hsla(pal.accent, None),
-      );
-      s.solid_background(crate::mana_theme::color_to_hsla(pal.text, None));
+      s.length(s.at.size[0], gpui_px(width));
+      s.length(s.at.size[1], gpui_px(height));
+      s.lengths(&s.at.corner_radii, gpui_px(width / 2.0));
+      let (edge, fill) = if gap > 0.0 {
+         // The border is the gap on both sides of an upright handle.
+         s.length(s.at.border_widths[1], gpui_px(gap));
+         s.length(s.at.border_widths[3], gpui_px(gap));
+         (pal.bg_surface, pal.accent)
+      } else {
+         s.lengths(&s.at.border_widths, gpui_px(1.0));
+         (pal.accent, pal.text)
+      };
+      s.hsla(s.at.border_color, crate::mana_theme::color_to_hsla(edge, None));
+      s.solid_background(crate::mana_theme::color_to_hsla(fill, None));
    });
    gpui::pointing(&mut div);
    // The action's id plus one, as page presses do, since zero is the null a
@@ -6594,7 +6632,7 @@ fn thumb(
       s.length(s.at.inset[3], gpui::fraction(value.clamp(0.0, 1.0)));
       s.length(s.at.inset[0], gpui_px(0.0));
       s.length(s.at.size[0], gpui_px(0.0));
-      s.length(s.at.size[1], gpui_px(THUMB_PX));
+      s.length(s.at.size[1], gpui_px(Shape::now().height));
    });
    Some(gpui::push_div(anchor, div))
 }

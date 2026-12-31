@@ -15,6 +15,9 @@ const HOVERED: (f32, f32) = (6.0, 20.0);
 const REACH: usize = 0x60;
 /// How much of the constants around a track's own holds the other sizes.
 const NEAR: usize = 0x2_0000;
+/// The slider is compiled into several crates, five times at rest and hovered
+/// on 2.0.102204; many more would be something else.
+const MOST: usize = 20;
 
 /// One `movss xmm0, [rip + constant]` of a track's thickness.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -32,7 +35,13 @@ pub fn slider_track(ix: &Index<'_>) -> Found<Vec<TrackLoad>> {
    const WIDE: Pattern = Pattern::new(
       "F3 0F 10 05 ?? ?? ?? ?? F3 0F 11 84 24 ?? ?? ?? ?? F3 0F 10 05 ?? ?? ?? ??",
    );
-   let mut loads = [(NARROW, 18), (WIDE, 21)]
+   // The same built into other crates, where the handle comes by a movd.
+   const MOVED: Pattern =
+      Pattern::new("F3 0F 10 05 ?? ?? ?? ?? F3 0F 11 44 24 ?? 66 0F 6E 05 ?? ?? ?? ??");
+   const MOVED_WIDE: Pattern = Pattern::new(
+      "F3 0F 10 05 ?? ?? ?? ?? F3 0F 11 84 24 ?? ?? ?? ?? 66 0F 6E 05 ?? ?? ?? ??",
+   );
+   let mut loads = [(NARROW, 18), (WIDE, 21), (MOVED, 18), (MOVED_WIDE, 21)]
       .into_iter()
       .flat_map(|(pattern, handle)| {
          ix.image
@@ -58,7 +67,7 @@ pub fn slider_track(ix: &Index<'_>) -> Found<Vec<TrackLoad>> {
       })
       .flat_map(|pair| [pair[0].0, pair[1].0])
       .collect::<Vec<_>>();
-   if !matches!(tracks.len(), 2 | 4) {
+   if tracks.is_empty() || tracks.len() > MOST {
       return Err(format!("{} loads of a slider's track", tracks.len()));
    }
    Ok(tracks)

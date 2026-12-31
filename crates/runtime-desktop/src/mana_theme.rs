@@ -2331,7 +2331,7 @@ pub(crate) mod tests {
       patch_window_theme(&hooks, dark.as_mut_ptr());
       assert!(!crate::elements::flush(ThemeMode::Dark), "already in effect");
       assert!(repaints(), "a window's own mode");
-      set_css(":root { --background-base-low: #73c48b; }");
+      let _ = set_css(":root { --background-base-low: #73c48b; }");
       repaints();
       let scope = super::AlignedBuf {
          words: vec![0xFFFF_FFFF_FF00_0000, 0],
@@ -2344,7 +2344,7 @@ pub(crate) mod tests {
       // SAFETY: a scope's tables stay where they are.
       let first = || unsafe { held.cast::<u32>().read() };
       assert_eq!(first(), 0x73C4_8BFF);
-      set_css(":root { --background-base-low: #ffffff; }");
+      let _ = set_css(":root { --background-base-low: #ffffff; }");
       repaints();
       assert_eq!(first(), 0xFFFF_FFFF, "a scope a view kept follows the theme");
       STATE.lock().unwrap_or_else(PoisonError::into_inner).base = None;

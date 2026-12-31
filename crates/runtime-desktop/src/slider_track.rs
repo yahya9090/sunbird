@@ -26,6 +26,11 @@ pub fn install(ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
+/// How thick a theme made the tracks at 100% zoom, `None` for Discord's own.
+pub fn shown() -> Option<f32> {
+   *SHOWN.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Makes every track `px` thick at 100% zoom, or as Discord has it for `None`.
 /// On the UI thread, which is the one that builds sliders.
 pub fn set(px: Option<f32>) {

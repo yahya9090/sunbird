@@ -64,7 +64,7 @@ The debug shell records the IDs of the containers Discord lays out, and DevTools
 | `#x:hover` | yes | at the very end, on a container with an ID |
 | `#x svg`, `#x > node` | yes | an icon, a layout box that is no container |
 | `#x::text`, `#x::icon`, `#x::image`, `#x::box`, `#x::thumb`, `#x::after`, `#x::before` | yes | what `#x` paints, and elements added first and last among its children |
-| `Slider ::thumb` | yes | the round handle of a slider: a filled circle as wide as a handle is, painted anywhere inside. It takes what `::box` does, a border of its own, and `width` and `height`, which change around its middle |
+| `#x ::thumb` | yes | the round handle of a slider: a filled circle as wide as a handle is, painted anywhere inside on the line of a track. It takes what `::box` does, a border of its own, and `width` and `height`, which change around its middle; the outline Discord gives it goes |
 | `*`, `body`, `#app-mount` | no | the token reader's, like `:root`: they hold variables and rules, and a property in them does nothing |
 | `Avatar` | no | a type name is never what a rule styles |
 | `dm-list` | no | an ID is written `#dm-list` |

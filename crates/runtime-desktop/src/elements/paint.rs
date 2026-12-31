@@ -68,6 +68,15 @@ const ENDINGS: [Target; 5] =
 /// and between them.
 const THUMB_PX: std::ops::RangeInclusive<f32> = 15.0..=21.0;
 
+/// How thick a slider's track is at 100% zoom, at rest and under the pointer.
+fn track_px() -> [f32; 2] {
+   #[cfg(all(target_os = "linux", x86_desktop))]
+   if let Some(px) = crate::slider_track::shown() {
+      return [px; 2];
+   }
+   [4.0, 6.0]
+}
+
 pub static HOOKS: [Hook; 4] = [
    hook!("paint glyph", painted::<GLYPH>),
    hook!("paint image", painted::<IMAGE>),
@@ -89,6 +98,12 @@ thread_local! {
    /// The glyphs of one run of text come one after another under the same
    /// stack.
    static MEMO: RefCell<[Memo; ENDINGS.len()]> = RefCell::new(Default::default());
+   /// The bounds of the last quad as thick as a slider's track, which its
+   /// handle is painted over.
+   static TRACK: Cell<Floats> = const { Cell::new([0.0; 4]) };
+   /// The bounds Discord gave the last handle that was reshaped. Its border
+   /// is a quad of its own that comes after it.
+   static HANDLE: Cell<Option<Floats>> = const { Cell::new(None) };
 }
 
 #[derive(Default)]
@@ -218,12 +233,21 @@ unsafe fn repaint(kind: usize, x: &mut [usize; INTS]) {
       if kind == QUAD {
          // SAFETY: `paint_quad`'s `&PaintQuad`, of the shape `paints` read.
          let host = unsafe { Quad::read(x[subject] as *const u8, &found.paints.shape) };
-         let thumb = sheet.index.any_ending_in(Target::Thumb) && host.thumb();
+         let thumbs = sheet.index.any_ending_in(Target::Thumb);
+         if thumbs && host.track() {
+            TRACK.set(host.get(host.shape.bounds));
+         }
+         let thumb = thumbs && host.thumb() && host.lies_on(TRACK.get());
          if thumb {
             matched(&mut memos[THUMB], &sheet, sheet.generation, THUMB, stack);
          }
          let thumb = thumb && !memos[THUMB].rules.is_empty();
-         if memos[QUAD].rules.is_empty() && !thumb {
+         // The outline of a handle that has another shape now.
+         let outline = thumbs
+            && !host.filled()
+            && host.bordered()
+            && HANDLE.get() == Some(host.get(host.shape.bounds));
+         if memos[QUAD].rules.is_empty() && !thumb && !outline {
             return;
          }
          let mut quad = host;
@@ -234,7 +258,13 @@ unsafe fn repaint(kind: usize, x: &mut [usize; INTS]) {
             for prop in props(&memos[THUMB]) {
                reshape(&mut quad, &host, prop);
             }
+            HANDLE.set(Some(host.get(host.shape.bounds)));
          }
+         if outline {
+            quad.set(quad.shape.border_widths, [0.0; 4]);
+            HANDLE.set(None);
+         }
+         quad.fit_corners();
          x[subject] = QUAD_COPY.with(|cell| {
             cell.set(quad.bytes);
             cell.as_ptr() as usize
@@ -441,6 +471,32 @@ impl Quad {
       self.get(self.shape.border_widths).iter().any(|&width| width > 0.0)
    }
 
+   /// Keeps the corners within the box, as Discord does before it paints
+   /// one: the renderer leaves out what a larger radius cuts off.
+   fn fit_corners(&mut self) {
+      let [_, _, width, height] = self.get(self.shape.bounds);
+      let most = width.min(height).max(0.0) / 2.0;
+      let radii = self.get(self.shape.corner_radii).map(|radius| radius.min(most));
+      self.set(self.shape.corner_radii, radii);
+   }
+
+   /// Whether it is as thick as the track of a slider, or a part of one.
+   fn track(&self) -> bool {
+      let height = self.get(self.shape.bounds)[3] / at_zoom(1.0);
+      self.filled() && track_px().iter().any(|px| (height - px).abs() < 0.25)
+   }
+
+   /// Whether its middle is on the line through `track`'s, at most a handle
+   /// past its ends: an empty part of a track has no width.
+   fn lies_on(&self, track: Floats) -> bool {
+      let [x, y, width, height] = self.get(self.shape.bounds);
+      let (middle, across) = (x + width / 2.0, y + height / 2.0);
+      track[3] > 0.0
+         && (across - (track[1] + track[3] / 2.0)).abs() < 1.0
+         && middle > track[0] - width
+         && middle < track[0] + track[2] + width
+   }
+
    /// Whether it is a filled circle the size of a slider's handle.
    fn thumb(&self) -> bool {
       let [_, _, width, height] = self.get(self.shape.bounds);
@@ -574,6 +630,29 @@ mod tests {
       assert_eq!(handle.get(handle.shape.bounds), [106.0, 44.0, 4.0, 28.0]);
       host.set(host.shape.bounds, [100.0, 50.0, 300.0, 16.0]);
       assert!(!host.thumb(), "a track");
+   }
+
+   #[test]
+   fn a_handle_lies_on_its_track() {
+      let mut handle = quad([0.0, 0.0, 1.0, 1.0], [0.0; 4]);
+      handle.set(handle.shape.bounds, [100.0, 50.0, 16.0, 16.0]);
+      assert!(handle.lies_on([20.0, 56.0, 300.0, 4.0]));
+      assert!(handle.lies_on([108.0, 56.0, 0.0, 4.0]), "an empty part");
+      assert!(!handle.lies_on([20.0, 80.0, 300.0, 4.0]), "another row");
+      assert!(!handle.lies_on([200.0, 56.0, 300.0, 4.0]), "beside it");
+      assert!(!handle.lies_on([0.0; 4]), "no track yet");
+      let mut track = handle;
+      track.set(track.shape.bounds, [20.0, 56.0, 300.0, 4.0]);
+      assert!(track.track() && !handle.track());
+   }
+
+   #[test]
+   fn corners_stay_within_the_box() {
+      let mut button = quad([0.0, 0.0, 1.0, 1.0], [0.0; 4]);
+      button.set(button.shape.bounds, [0.0, 0.0, 40.0, 30.0]);
+      button.set(button.shape.corner_radii, [999.0, 6.0, 6.0, 999.0]);
+      button.fit_corners();
+      assert_eq!(button.get(button.shape.corner_radii), [15.0, 6.0, 6.0, 15.0]);
    }
 
    #[test]
