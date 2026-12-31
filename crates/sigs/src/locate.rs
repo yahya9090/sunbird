@@ -1162,7 +1162,8 @@ pub const LOCATORS: &[Locator] = &[
          on_profiles_target(ix, || {
             let at = animated_images::animated_images(ix)?;
             let icon = animated_images::server_icon(ix)?;
-            Ok(format!("{at:x?}, {icon:x?}"))
+            let focus = animated_images::focus_asked(ix)?;
+            Ok(format!("{at:x?}, {icon:x?}, focus asked @ {focus:#x}"))
          })
       },
    },

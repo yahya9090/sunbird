@@ -9,6 +9,9 @@
 //!
 //! The server list asks for a server's icon once still, and once more moving
 //! while the pointer is on it.
+//!
+//! What draws a moving picture's frames goes to the next one only while its
+//! window is the focused one.
 
 use crate::{
    Found,
@@ -26,6 +29,9 @@ const TOOLTIP_STATE: &[u8] = b"hover-since";
 const TINT: &[u8] = b"{}.tint_mask";
 /// Names only the function drawing a server in the server list gives both of.
 const SERVER: [&[u8]; 2] = [b"rail-combine", b"rail-guild"];
+
+/// The name of what draws a moving picture's frames.
+const FRAMES: &[u8] = b"image-frame";
 
 /// The picture's address, a `SharedString`.
 pub const ADDRESS_AT: usize = 0x68;
@@ -97,6 +103,34 @@ pub fn server_icon(ix: &Index<'_>) -> Found<ServerIcon> {
       picture,
       moves,
    })
+}
+
+/// The call asking whether the window is focused, `fn(window) -> bool`, before
+/// a moving picture goes to its next frame.
+pub fn focus_asked(ix: &Index<'_>) -> Found<usize> {
+   let func = loaders_of(ix, FRAMES).one("moving picture's frames")?;
+   // The window keeps whether it is focused in a shared cell, whose value
+   // comes after its two counts.
+   let asked = func
+      .calls_at()
+      .into_iter()
+      .filter(|&(_, callee)| {
+         ix.func(callee).is_ok_and(|test| {
+            let steps = test.steps();
+            test.calls().len() == 1
+               && matches!(
+                  steps
+                     .iter()
+                     .filter(|step| matches!(step.op, Op::Load { size: 1 | 8, .. }))
+                     .collect::<Vec<_>>()[..],
+                  [cell, focused] if matches!(cell.op, Op::Load { size: 8, .. })
+                     && matches!(focused.op, Op::Load { size: 1, offset: 16, .. })
+               )
+         })
+      })
+      .map(|(site, _)| site)
+      .collect::<Vec<_>>();
+   one("focused window test", &asked)
 }
 
 fn hover_plays(ix: &Index<'_>) -> Found<usize> {

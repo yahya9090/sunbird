@@ -5,9 +5,11 @@
 //! The ones in messages are handed a still picture's address, which is turned
 //! into the moving one's while the picture renders
 //! ([`phoenix_sigs::locate::animated_images`]). The server list gets a moving
-//! icon's address where it asks for a still one's. Discord still stops them all
-//! while its window is in the background, and where its performance settings
-//! freeze them.
+//! icon's address where it asks for a still one's. Discord also stops them all
+//! while another window is focused, which on a tiling desktop is most of the
+//! time, so what draws their frames is told its window is focused. They still
+//! stop where Discord's performance settings freeze them, and a window nobody
+//! sees draws no frames.
 
 use std::{
    ffi::c_void,
@@ -52,6 +54,9 @@ type PictureFn = unsafe extern "C" fn(*mut c_void, u8) -> *mut c_void;
 /// `moves(picture, moves) -> picture`.
 type MovesFn = unsafe extern "C" fn(*mut c_void, bool) -> *mut c_void;
 
+/// `focused(window) -> bool`.
+type FocusedFn = unsafe extern "C" fn(*const c_void) -> bool;
+
 const NO_ICON: usize = usize::MAX;
 
 static PLAYS: OnceLock<PlaysFn> = OnceLock::new();
@@ -61,6 +66,7 @@ static MOVES_AT: OnceLock<usize> = OnceLock::new();
 static ICON: OnceLock<IconFn> = OnceLock::new();
 static PICTURE: OnceLock<PictureFn> = OnceLock::new();
 static MOVES: OnceLock<MovesFn> = OnceLock::new();
+static FOCUSED: OnceLock<FocusedFn> = OnceLock::new();
 /// Whether the server whose icon is being drawn got a moving address.
 static ICON_MOVES: AtomicBool = AtomicBool::new(false);
 static ON: AtomicBool = AtomicBool::new(false);
@@ -70,6 +76,10 @@ const MOVING: &str = "&animated=true";
 /// Where avatar decorations and nameplates are, each a `static` and an
 /// `animated` file.
 const SHOP: &str = "media/v1/collectibles-shop/";
+/// Avatar decorations, whose one file moves if it is passed through as it is.
+const DECORATIONS: &str = "avatar-decoration-presets/";
+const STILL: &str = "&passthrough=false";
+const PASSED: &str = "&passthrough=true";
 
 pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    let found = match crate::located::get("animated_images::animated_images", || {
@@ -105,6 +115,7 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    } {
       let _ = RENDER.set(render);
    }
+   install_focus(image, ix);
    let icon = match crate::located::get("animated_images::server_icon", || {
       phoenix_sigs::locate::animated_images::server_icon(ix)
    }) {
@@ -142,6 +153,31 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
    }
 }
 
+fn install_focus(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+   let site = match crate::located::get("animated_images::focus_asked", || {
+      phoenix_sigs::locate::animated_images::focus_asked(ix)
+   }) {
+      Ok(site) => site,
+      Err(err) => {
+         log::warn!("animated images: {err}, they stop while another window is focused");
+         return;
+      },
+   };
+   // SAFETY: runs before Discord's threads; the detour has the ABI of the
+   // function the call goes to.
+   if let Some(focused) = unsafe {
+      crate::hook_call::<FocusedFn>(
+         image,
+         site,
+         focused_detour as *const () as usize,
+         "animated images: focus hook failed",
+      )
+   } {
+      let _ = FOCUSED.set(focused);
+      log::info!("animated images: moving in unfocused windows, hooked @ {site:#x}");
+   }
+}
+
 pub fn ready() -> bool {
    PLAYS.get().is_some() && RENDER.get().is_some()
 }
@@ -162,6 +198,14 @@ unsafe extern "C" fn plays_detour(
    }
    // SAFETY: forwards the function's own arguments.
    unsafe { PLAYS.wait()(state, delay, by, window, app) }
+}
+
+unsafe extern "C" fn focused_detour(window: *const c_void) -> bool {
+   if ON.load(Ordering::Relaxed) {
+      return true;
+   }
+   // SAFETY: forwards the function's own argument.
+   unsafe { FOCUSED.wait()(window) }
 }
 
 unsafe extern "C" fn icon_detour(
@@ -259,12 +303,18 @@ unsafe fn moving(picture: *const u8, moves_at: usize) -> Option<&'static str> {
 }
 
 /// Discord names an asset that moves with a hash that starts with `a_`. What
-/// its shop sells has both files whether it moves or not.
+/// its shop sells has both files whether it moves or not, and an avatar
+/// decoration's address says whether to flatten it.
 fn moving_address(still: &str) -> Option<String> {
    let path = still.strip_prefix(CDN)?;
    if let Some(item) = path.strip_prefix(SHOP) {
       let item = item.strip_suffix("/static")?;
       return Some(format!("{CDN}{SHOP}{item}/animated"));
+   }
+   if path.starts_with(DECORATIONS) {
+      return path
+         .contains(STILL)
+         .then(|| still.replacen(STILL, PASSED, 1));
    }
    let (path, query) = path.split_once('?')?;
    let (_, file) = path.rsplit_once('/')?;
@@ -287,7 +337,13 @@ mod tests {
          moving_address("https://cdn.discordapp.com/media/v1/collectibles-shop/1/static").as_deref(),
          Some("https://cdn.discordapp.com/media/v1/collectibles-shop/1/animated")
       );
+      let still = "https://cdn.discordapp.com/avatar-decoration-presets/a_1.png?size=96&passthrough=false";
+      assert_eq!(
+         moving_address(still).as_deref(),
+         Some("https://cdn.discordapp.com/avatar-decoration-presets/a_1.png?size=96&passthrough=true")
+      );
       for other in [
+         "https://cdn.discordapp.com/avatar-decoration-presets/a_1.png?size=96&passthrough=true",
          "https://cdn.discordapp.com/media/v1/collectibles-shop/1/animated",
          "https://cdn.discordapp.com/avatars/1/2f.webp?size=80",
          "https://cdn.discordapp.com/avatars/1/a_2f.webp?size=80&animated=true",
