@@ -62,7 +62,6 @@ struct UserInfo {
 
 #[derive(Clone, Default)]
 struct ChannelInfo {
-   id:       String,
    name:     String,
    guild_id: String,
    kind:     u64,
@@ -185,9 +184,8 @@ fn record_channel(st: &mut VoiceState, c: &Value, fallback_guild: &str) {
    };
    let kind = c.get("type").and_then(Value::as_u64).unwrap_or(0);
    st.channels.insert(
-      id.clone(),
+      id,
       ChannelInfo {
-         id,
          name,
          guild_id,
          kind,

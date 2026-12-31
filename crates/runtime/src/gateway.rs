@@ -943,11 +943,14 @@ static NATIVE_TAP: OnceLock<fn(&str, &str)> = OnceLock::new();
 /// Registers a single native observer callback for the named gateway events.
 pub fn set_native_tap(tap: fn(&str, &str), events: &[&str]) {
    let _ = NATIVE_TAP.set(tap);
+   let mut hooked = 0usize;
    for name in events {
       if let Some(id) = event(name) {
          install(id, Owner::Native);
+         hooked += 1;
       }
    }
+   log::info!("gateway native tap: registered {hooked}/{} events", events.len());
 }
 
 impl Owner {

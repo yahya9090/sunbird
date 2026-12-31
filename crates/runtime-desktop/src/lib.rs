@@ -639,8 +639,6 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
    feature("user_settings", || user_settings::install(&ix));
    #[cfg(any(x86_desktop, target_os = "macos"))]
    feature("voice", || voice::install(&ix));
-   #[cfg(target_os = "linux")]
-   ii_discord_voice::start();
    #[cfg(all(windows, x86_desktop))]
    feature("go_live_controls", || stream_source::install(&ix));
    #[cfg(any(x86_desktop, target_os = "macos"))]
@@ -779,6 +777,8 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
       // Before the direct-call hooks: READY is found from the handler's first
       // call, which reads as the hook's jump once the handler is hooked.
       feature("ready", || ready::install(&image, &ix));
+      #[cfg(target_os = "linux")]
+      ii_discord_voice::start();
       #[cfg(arm64_desktop)]
       feature("direct_calls", || route_direct_calls(&image));
       discord::install(&image, &ix);
