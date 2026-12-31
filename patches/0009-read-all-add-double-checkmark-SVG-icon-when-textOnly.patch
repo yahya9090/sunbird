@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: yahya9090 <yahya9090@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 14:15:45 +0300
+Subject: [PATCH] read-all: add double-checkmark SVG icon when textOnly is off
+
+---
+ plugins/read-all/src/lib.rs | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/plugins/read-all/src/lib.rs b/plugins/read-all/src/lib.rs
+index dd530c0..53960e1 100644
+--- a/plugins/read-all/src/lib.rs
++++ b/plugins/read-all/src/lib.rs
+@@ -18,6 +18,7 @@ use sunbird::plugin::{
+       Button,
+       ButtonStyle,
+       Component,
++      Icon,
+       Mounted,
+       Node,
+       mount,
+@@ -62,10 +63,21 @@ thread_local! {
+    static BUSY: Cell<bool> = const { Cell::new(false) };
+ }
+ 
++/// Crisp double-checkmark SVG for the non-text-only Read All button.
++const READ_ALL_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/></svg>"#;
++
+ fn look(text_only: bool) -> Component {
+    Component::Button(Button {
+-      label:    "Read All".to_owned(),
+-      icon:     None,
++      label:    if text_only {
++         "Read All".to_owned()
++      } else {
++         String::new()
++      },
++      icon:     if text_only {
++         None
++      } else {
++         Some(Icon::Svg(READ_ALL_SVG.to_owned()))
++      },
+       style:    if text_only { ButtonStyle::Ghost } else { ButtonStyle::Secondary },
+       active:   false,
+       disabled: false,
