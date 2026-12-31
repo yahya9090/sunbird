@@ -1284,6 +1284,7 @@ impl Platform for Desktop {
                id,
                label,
                ghost: button.style == ButtonStyle::Ghost,
+               icon: button.icon.as_ref().and_then(icons::path),
             });
          },
          Some(MountSlot::GifPicker) => gif_picker::set_button(

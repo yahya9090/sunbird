@@ -3376,7 +3376,12 @@ fn add_server_list_button<'js>(
             if let Some(label) = label
                && held(&ctx)
             {
-               server_list::set(Button { id, label, ghost: false });
+               server_list::set(Button {
+                  id,
+                  label,
+                  ghost: false,
+                  icon: None,
+               });
             }
             Ok(())
          },
@@ -3391,7 +3396,12 @@ fn add_server_list_button<'js>(
       .borrow_mut()
       .push((id, plugin.to_owned(), on_press));
    drop(registry);
-   server_list::set(Button { id, label, ghost: false });
+   server_list::set(Button {
+      id,
+      label,
+      ghost: false,
+      icon: None,
+   });
    Ok(remove)
 }
 

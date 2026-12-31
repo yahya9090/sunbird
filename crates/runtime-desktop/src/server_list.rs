@@ -57,6 +57,8 @@ pub struct Button {
    pub id:    u64,
    pub label: String,
    pub ghost: bool,
+   /// Drawn in place of the label where icons can be.
+   pub icon:  Option<&'static str>,
 }
 
 /// `fn(out, &Rail, index, u32, bool, window, cx) -> out`, with one more
@@ -98,6 +100,9 @@ const CURSOR_POINTING_HAND: u8 = 5;
 /// A server's icon is this wide, and so are the buttons.
 const BUTTON_PX: f32 = 48.0;
 const FONT_PX: f32 = 11.0;
+/// An icon's size, and the space above and below it.
+const ICON_PX: f32 = 20.0;
+const ICON_PAD_PX: f32 = 8.0;
 const SEMIBOLD: f32 = 600.0;
 
 static ORIGINAL: OnceLock<ItemFn> = OnceLock::new();
@@ -349,15 +354,25 @@ fn decorate(sret: *mut RawAnyElement) {
    crate::health::slot_drawn(phoenix_runtime::MountSlot::ServerList);
 }
 
-/// A button as wide as a server's icon, its label small and centered on the
-/// surface the server list's own controls use, or on none for a ghost.
+/// A button as wide as a server's icon, its icon or else its label small and
+/// centered on the surface the server list's own controls use, or on none for
+/// a ghost.
 fn pill(button: &Button) -> Option<RawDiv> {
    let palette = sunbird_palette();
+   let content = if button.ghost { palette.text_muted } else { palette.text };
+   let icon = button.icon.and_then(|path| {
+      gpui::svg_any(path, gpui::at_zoom(ICON_PX), color_to_hsla(content, None))
+   });
+   let (pad, radius) = if icon.is_some() {
+      (ICON_PAD_PX, ICON_PAD_PX + ICON_PX / 2.0)
+   } else {
+      (4.0, 8.0)
+   };
    let mut pill = h_row(0.0, false)?;
    style_div(&mut pill, |s| {
       s.length(s.at.size[0], gpui::at_zoom(BUTTON_PX));
-      s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui::at_zoom(4.0));
-      s.lengths(&s.at.corner_radii, gpui::at_zoom(8.0));
+      s.lengths(&[s.at.padding[0], s.at.padding[2]], gpui::at_zoom(pad));
+      s.lengths(&s.at.corner_radii, gpui::at_zoom(radius));
       s.set(s.at.justify_content, JUSTIFY_CENTER);
       s.set(s.at.align_items, ALIGN_CENTER);
       s.set(s.at.mouse_cursor, CURSOR_POINTING_HAND);
@@ -381,6 +396,19 @@ fn pill(button: &Button) -> Option<RawDiv> {
          &format!("sunbird-server-list-button-{}", button.id),
          color_to_hsla(palette.bg_surface.mix(palette.text, 0.10), None),
       );
+   }
+   #[cfg(all(target_os = "linux", x86_desktop))]
+   if !button.ghost {
+      gpui::hover_style(&mut pill, &format!("sunbird-server-list-button-{}", button.id), |s| {
+         s.solid_background(color_to_hsla(palette.bg_surface.mix(palette.text, 0.10), None));
+      });
+   }
+   if let Some(mut icon) = icon {
+      if !push_any(&mut pill, &mut icon) {
+         return None;
+      }
+      modal::listen_mouse_down(&mut pill, button.id as *mut u8, &PRESS_VTBL);
+      return Some(pill);
    }
    let mut label = raw_div()?;
    style_div(&mut label, |s| {
