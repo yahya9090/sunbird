@@ -14,6 +14,7 @@ this file holds what is only true here. Target: Discord Phoenix 2.0.102204, Linu
   companion's protocol. `voice_settings.rs` beside it calls Discord's own functions.
 - `.github/workflows/release-fork.yml` builds each push to `patched` and publishes the loader and
   `version.json` as the latest release, which the in-app updater reads (`FORK_RELEASES`).
+  It lists the loader alone; the updater reads plugins and launchers from upstream's own manifest.
 - Only a loader release may be marked latest, or the updater finds no `version.json`.
 
 ## Working on it
@@ -29,6 +30,16 @@ this file holds what is only true here. Target: Discord Phoenix 2.0.102204, Linu
   `leyline::hosted::slider::Slider`, `SwitchIndicator > div`.
 - The installed launcher updates from assets.sunbird.tools, not from this fork: keep `auto_update=false`
   in `launcher.conf`, or it replaces the fork's loader with upstream's.
+
+## Colors no token reaches
+- Views pass hard-coded colors through `theme.color(0xRRGGBBAA)`. `fixed_colors.rs` hooks it and maps the
+  brand and status ones to tokens; add a color to `token()` there. Other fixed colors stay Discord's.
+- `call_button_colors.rs` hooks the function that colors a call's round buttons. Rest takes
+  `control-overlay-secondary-*`, on `control-overlay-primary-*`, muted `*-voice-muted` with
+  `control-critical-secondary-background-hover`, and leave `control-critical-primary-*`.
+- Code sits 0x1000 past its file offset in the Linux binary; `.rodata` does not.
+- The user runs the `ii-midnight` theme only. Its design follows P3DROVFX/ii-p3drovfx (`Appearance.qml`):
+  tonal container pairs, no outlines, hover mixes 10% of the on-color in.
 
 ## Voice bridge
 | Field | Source |

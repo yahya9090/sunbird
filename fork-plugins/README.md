@@ -24,6 +24,8 @@ Copy any file into `~/.local/share/discord-phoenix/sunbird/plugins/` or install 
 - `0008` to `0013` — AlwaysTrust, read-all icon, the live iiDiscordVoice bridge, slider locator
 - `0014` — real push to talk, per-user volume and speaking in the bridge
 - `0015` — pages of Discord's executable are handed back to the system a minute after start
+- `0016` — the updater takes the loader from the fork and everything else from upstream
+- `0017` — colors Discord hard-codes (mention hover, call buttons) follow the theme
 
 ## Patches for sunbird-tools/plugins (`fork-plugins/plugins-repo/*.patch`)
 - `0001-mention-avatars-linux.patch` — Linux x86_64 port. Its native library is an asset of the

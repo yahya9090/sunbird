@@ -1,0 +1,717 @@
+From 6dbf79c0718d054ea91469e2ca6568d67e045d74 Mon Sep 17 00:00:00 2001
+From: yahya9090 <yahya9090@users.noreply.github.com>
+Date: Thu, 31 Dec 2026 20:14:14 +0300
+Subject: [PATCH] runtime-desktop: theme the colors Discord hard-codes
+
+A mention under the pointer, the buttons of a call and other views draw fixed
+colors that no token reaches. While a theme is on, the method they ask answers
+with the theme's brand and status colors, and a call's buttons take the overlay
+and muted tokens.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../runtime-desktop/src/call_button_colors.rs | 228 ++++++++++++++++++
+ crates/runtime-desktop/src/fixed_colors.rs    | 173 +++++++++++++
+ crates/runtime-desktop/src/lib.rs             |   8 +
+ crates/runtime-desktop/src/located.rs         |  14 ++
+ crates/runtime-desktop/src/mana_theme.rs      |  20 ++
+ crates/sigs/src/locate.rs                     |  30 +++
+ crates/sigs/src/locate/fixed_color.rs         | 127 ++++++++++
+ 7 files changed, 600 insertions(+)
+ create mode 100644 crates/runtime-desktop/src/call_button_colors.rs
+ create mode 100644 crates/runtime-desktop/src/fixed_colors.rs
+ create mode 100644 crates/sigs/src/locate/fixed_color.rs
+
+diff --git a/crates/runtime-desktop/src/call_button_colors.rs b/crates/runtime-desktop/src/call_button_colors.rs
+new file mode 100644
+index 00000000..79b86bac
+--- /dev/null
++++ b/crates/runtime-desktop/src/call_button_colors.rs
+@@ -0,0 +1,228 @@
++//! The round buttons of a call: mute, camera, share, leave and the rest.
++//! Discord takes only the leave button's colors from the theme and hard-codes
++//! the others', white over whatever is behind them. While a theme is on, each
++//! kind takes the tokens it stands for here: `control-overlay-secondary-*` for
++//! a button at rest, `control-overlay-primary-*` for one that is on and
++//! `*-voice-muted` for a muted one.
++
++use std::sync::{
++   OnceLock,
++   atomic::{
++      AtomicUsize,
++      Ordering,
++   },
++};
++
++use phoenix_hook::image::Image;
++
++const TOKENS: [&str; 9] = [
++   "control-overlay-secondary-background-default",
++   "control-overlay-secondary-icon-default",
++   "control-overlay-secondary-background-hover",
++   "control-overlay-primary-background-default",
++   "control-overlay-primary-icon-default",
++   "control-overlay-primary-background-hover",
++   "background-voice-muted",
++   "icon-voice-muted",
++   "control-critical-secondary-background-hover",
++];
++/// `#FFFFFF1A`, the neutral kind's fill.
++const NEUTRAL: u32 = 0xFFFF_FF1A;
++
++/// What the function returns, colors as `0xRRGGBBAA`.
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++struct Colors {
++   filled: u32,
++   fill:   u32,
++   icon:   u32,
++   hover:  u32,
++}
++
++/// Discord's `ThemeRef`: which of its three forms it is, then its pointer.
++#[repr(C)]
++struct ThemeRef {
++   form:    usize,
++   pointer: *const u8,
++}
++
++impl ThemeRef {
++   /// The color table, which sits behind the counts of the two shared forms.
++   const fn colors(&self) -> *const u8 {
++      self.pointer.wrapping_add(match self.form {
++         0 => 0,
++         2 => 0x10,
++         _ => 0x70,
++      })
++   }
++}
++
++type ColorsFn = unsafe extern "C" fn(*mut Colors, u8, *const ThemeRef) -> *mut Colors;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++enum Kind {
++   /// No fill until the pointer is over it.
++   Clear,
++   Neutral,
++   /// Sharing or showing video, green.
++   On,
++   Muted,
++   /// The leave button, whose colors are the theme's already.
++   Critical,
++}
++
++struct Kinds {
++   kinds:   Vec<Kind>,
++   offsets: [u32; TOKENS.len()],
++}
++
++static KINDS: OnceLock<Kinds> = OnceLock::new();
++static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let (found, saturation) = match (
++      crate::located::CALL_BUTTON.get(ix),
++      crate::located::FIXED_COLOR.get(ix),
++   ) {
++      (Ok(found), Ok(color)) => (found, color.saturation),
++      (Err(err), _) | (_, Err(err)) => {
++         log::warn!("call button colors: {err}, they stay Discord's");
++         return;
++      },
++   };
++   // SAFETY: the locator checked that `colors` takes a return slot, a scalar
++   // and a pointer.
++   let colors = unsafe { std::mem::transmute::<usize, ColorsFn>(found.colors) };
++   let kinds = kinds(colors, found.kinds, saturation);
++   let offsets = crate::mana_theme::token_offsets(&TOKENS, saturation + size_of::<f32>())
++      .filter(|offsets| !offsets.contains(&u32::MAX));
++   let (Some(kinds), Some(offsets)) = (kinds, offsets) else {
++      log::warn!("call button colors: not the kinds expected, they stay Discord's");
++      return;
++   };
++   let _ = KINDS.set(Kinds { kinds, offsets });
++   // SAFETY: runs before Discord's threads, and the detour has the target's
++   // ABI.
++   let original = unsafe {
++      crate::hook::<usize>(
++         image,
++         found.colors,
++         detour as *const () as usize,
++         "call button colors",
++      )
++   };
++   if let Some(original) = original {
++      ORIGINAL.store(original, Ordering::Release);
++      log::info!("call button colors: hooked @ {:#x}", found.colors);
++   }
++}
++
++/// What each of the function's `count` kinds is, from what it draws them with
++/// on a table of no colors at full saturation.
++fn kinds(colors: ColorsFn, count: usize, saturation: usize) -> Option<Vec<Kind>> {
++   let mut table = vec![0_u32; saturation / 4 + 1];
++   *table.last_mut()? = 1.0_f32.to_bits();
++   let theme = ThemeRef {
++      form:    0,
++      pointer: table.as_ptr().cast(),
++   };
++   let kinds = (0..u8::try_from(count).ok()?)
++      .map(|kind| {
++         let mut out = Colors::default();
++         // SAFETY: `kind` is in the function's jump table, and it only reads
++         // colors and the saturation from the table, which holds them all.
++         unsafe { colors(&raw mut out, kind, &raw const theme) };
++         classify(out)
++      })
++      .collect::<Option<Vec<_>>>()?;
++   let all = [
++      Kind::Clear,
++      Kind::Neutral,
++      Kind::On,
++      Kind::Muted,
++      Kind::Critical,
++   ];
++   (kinds.len() == all.len() && all.iter().all(|kind| kinds.contains(kind))).then_some(kinds)
++}
++
++fn classify(colors: Colors) -> Option<Kind> {
++   let [red, green, ..] = colors.icon.to_be_bytes();
++   Some(match colors {
++      Colors { filled: 0, .. } => Kind::Clear,
++      Colors { fill: NEUTRAL, .. } => Kind::Neutral,
++      Colors { icon: 0, .. } => Kind::Critical,
++      _ if green > red => Kind::On,
++      _ if red > green => Kind::Muted,
++      _ => return None,
++   })
++}
++
++unsafe extern "C" fn detour(out: *mut Colors, kind: u8, theme: *const ThemeRef) -> *mut Colors {
++   let original = ORIGINAL.load(Ordering::Acquire);
++   if original != 0 {
++      // SAFETY: the trampoline runs the function, with the caller's arguments.
++      unsafe { std::mem::transmute::<usize, ColorsFn>(original)(out, kind, theme) };
++   }
++   if crate::mana_theme::themed()
++      && let Some(found) = KINDS.get()
++      && let Some(&kind) = found.kinds.get(usize::from(kind))
++      && let Some(first) = match kind {
++         Kind::Clear | Kind::Neutral => Some(0),
++         Kind::On => Some(3),
++         Kind::Muted => Some(6),
++         Kind::Critical => None,
++      }
++      && let Some(&[fill, icon, hover]) = found.offsets.get(first..first + 3)
++   {
++      // SAFETY: `theme` is the caller's live theme, `token_offsets` checked
++      // that each offset is a color inside its table, and `out` is the
++      // caller's slot.
++      unsafe {
++         let colors = (*theme).colors();
++         let token = |offset: u32| {
++            colors
++               .wrapping_add(offset as usize)
++               .cast::<u32>()
++               .read_unaligned()
++         };
++         out.write(Colors {
++            filled: u32::from(kind != Kind::Clear),
++            fill:   token(fill),
++            icon:   token(icon),
++            hover:  token(hover),
++         });
++      }
++   }
++   out
++}
++
++#[cfg(test)]
++mod tests {
++   use super::{
++      Colors,
++      Kind,
++      classify,
++   };
++
++   #[test]
++   fn tells_the_kinds_apart_by_what_discord_draws_them_with() {
++      let colors = |filled, fill, icon, hover| {
++         Colors {
++            filled,
++            fill,
++            icon,
++            hover,
++         }
++      };
++      for (drawn, kind) in [
++         (colors(0, 0, 0xFFFF_FFFF, 0xFFFF_FF1A), Kind::Clear),
++         (colors(1, 0xFFFF_FF1A, 0xFFFF_FFFF, 0xFFFF_FF1A), Kind::Neutral),
++         (colors(1, 0x0085_451F, 0x73C4_8BFF, 0x0085_453D), Kind::On),
++         (colors(1, 0, 0xDA3E_44FF, 0xD22D_3929), Kind::Muted),
++         (colors(1, 0, 0, 0), Kind::Critical),
++      ] {
++         assert_eq!(classify(drawn), Some(kind));
++      }
++      assert_eq!(classify(colors(1, 0x1111_11FF, 0x2222_22FF, 0)), None);
++   }
++}
+diff --git a/crates/runtime-desktop/src/fixed_colors.rs b/crates/runtime-desktop/src/fixed_colors.rs
+new file mode 100644
+index 00000000..c3e93b21
+--- /dev/null
++++ b/crates/runtime-desktop/src/fixed_colors.rs
+@@ -0,0 +1,173 @@
++//! The colors Discord's views hard-code, drawn in the theme's. A mention
++//! under the pointer, for one, turns `#5865F2` whatever the theme sets. Every
++//! view asks one method of the color table for them
++//! ([`phoenix_sigs::locate::fixed_color`]), so while a theme is on, that method
++//! answers for the brand and status colors with the token they stand for.
++
++use std::sync::atomic::{
++   AtomicU32,
++   AtomicUsize,
++   Ordering,
++};
++
++use phoenix_hook::image::Image;
++
++/// The tokens that stand in, in the order of [`OFFSETS`].
++const TOKENS: [&str; 8] = [
++   "background-brand",
++   "control-primary-background-hover",
++   "control-primary-background-active",
++   "text-brand",
++   "status-positive",
++   "status-danger",
++   "status-warning",
++   "control-primary-text-default",
++];
++const BRAND: usize = 0;
++const BRAND_HOVER: usize = 1;
++const BRAND_ACTIVE: usize = 2;
++const BRAND_TEXT: usize = 3;
++const POSITIVE: usize = 4;
++const DANGER: usize = 5;
++const WARNING: usize = 6;
++const ON_BRAND: usize = 7;
++
++const WHITE: u32 = 0xFFFF_FFFF;
++/// How far past a view's request for the brand its request for the white it
++/// draws on it sits.
++const PAIR_REACH: usize = 0xA0;
++const UNSET: u32 = u32::MAX;
++
++/// Where each of [`TOKENS`] sits in the color table.
++static OFFSETS: [AtomicU32; TOKENS.len()] = [const { AtomicU32::new(UNSET) }; TOKENS.len()];
++static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
++/// Where the last request for the brand came from.
++static BRAND_FROM: AtomicUsize = AtomicUsize::new(0);
++
++pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
++   let found = match crate::located::FIXED_COLOR.get(ix) {
++      Ok(found) => found,
++      Err(err) => {
++         log::warn!("fixed colors: {err}, they stay Discord's");
++         return;
++      },
++   };
++   // The saturation is the table's last field.
++   let size = found.saturation + size_of::<f32>();
++   let Some(offsets) = crate::mana_theme::token_offsets(&TOKENS, size) else {
++      log::warn!("fixed colors: no color table to take them from, they stay Discord's");
++      return;
++   };
++   for (slot, offset) in OFFSETS.iter().zip(offsets) {
++      slot.store(offset, Ordering::Relaxed);
++   }
++   // SAFETY: runs before Discord's threads, and the shim keeps the method's
++   // arguments and ABI.
++   let original = unsafe {
++      crate::hook::<usize>(
++         image,
++         found.color,
++         shim as *const () as usize,
++         "fixed colors",
++      )
++   };
++   if let Some(original) = original {
++      ORIGINAL.store(original, Ordering::Release);
++      log::info!("fixed colors: hooked @ {:#x}", found.color);
++   }
++}
++
++/// Hands [`color`] the address its caller goes on from, too.
++#[unsafe(naked)]
++extern "C" fn shim() {
++   core::arch::naked_asm!(
++      "mov rdx, qword ptr [rsp]",
++      "jmp {color}",
++      color = sym color,
++   );
++}
++
++/// The method, with `from` as the address of the call it answers.
++unsafe extern "C" fn color(colors: *const u8, rgba: u32, from: usize) -> u32 {
++   if crate::mana_theme::themed()
++      && let Some(token) = stand_in(rgba, from)
++      && let Some(slot) = OFFSETS.get(token)
++      && let offset = slot.load(Ordering::Relaxed)
++      && offset != UNSET
++   {
++      // SAFETY: `colors` is a live table, and `token_offsets` checked that the
++      // offset is a color inside one.
++      let themed = unsafe { colors.add(offset as usize).cast::<u32>().read_unaligned() };
++      return fade(themed, rgba);
++   }
++   let original = ORIGINAL.load(Ordering::Acquire);
++   if original == 0 {
++      return rgba;
++   }
++   // SAFETY: the trampoline runs the method, with the caller's own arguments.
++   unsafe {
++      std::mem::transmute::<usize, unsafe extern "C" fn(*const u8, u32) -> u32>(original)(
++         colors, rgba,
++      )
++   }
++}
++
++/// Which of [`TOKENS`] stands in for `rgba`, asked for at `from`.
++fn stand_in(rgba: u32, from: usize) -> Option<usize> {
++   if rgba == WHITE {
++      let brand = BRAND_FROM.load(Ordering::Relaxed);
++      return (brand != 0 && from.wrapping_sub(brand) < PAIR_REACH).then_some(ON_BRAND);
++   }
++   let token = token(rgba >> 8)?;
++   if token <= BRAND_ACTIVE {
++      BRAND_FROM.store(from, Ordering::Relaxed);
++   }
++   Some(token)
++}
++
++const fn token(rgb: u32) -> Option<usize> {
++   Some(match rgb {
++      0x58_65F2 | 0x5A_68F2 | 0x63_74F4 | 0x50_5DDB => BRAND,
++      0x46_54C0 => BRAND_HOVER,
++      0x3A_48A3 | 0x30_3E8D | 0x34_42D9 | 0x2D_35AD => BRAND_ACTIVE,
++      0x74_87F8 | 0x79_8DF9 | 0x8C_A0FD | 0x94_A8FF => BRAND_TEXT,
++      0x3D_9E60 | 0x73_C48B | 0x00_8545 => POSITIVE,
++      0xDA_3E44 | 0xD6_363F | 0xD2_2D39 => DANGER,
++      0xFD_B833 => WARNING,
++      _ => return None,
++   })
++}
++
++/// `color` with its alpha times that of the color it replaces.
++const fn fade(color: u32, replaced: u32) -> u32 {
++   let alpha = ((color & 0xFF) * (replaced & 0xFF) + 127) / 255;
++   (color & 0xFFFF_FF00) | alpha
++}
++
++#[cfg(test)]
++mod tests {
++   use super::{
++      BRAND,
++      ON_BRAND,
++      WHITE,
++      fade,
++      stand_in,
++   };
++
++   #[test]
++   fn takes_white_for_the_text_on_a_brand_fill_only_right_after_it() {
++      assert_eq!(stand_in(WHITE, 0x1000), None);
++      assert_eq!(stand_in(0x5865_F2FF, 0x1000), Some(BRAND));
++      assert_eq!(stand_in(WHITE, 0x1010), Some(ON_BRAND));
++      assert_eq!(stand_in(WHITE, 0x0FF0), None);
++      assert_eq!(stand_in(WHITE, 0x2000), None);
++      assert_eq!(stand_in(0x1234_56FF, 0x1010), None);
++   }
++
++   #[test]
++   fn keeps_the_alpha_of_the_color_it_replaces() {
++      assert_eq!(fade(0x1122_33FF, 0x5865_F252), 0x1122_3352);
++      assert_eq!(fade(0x1122_3380, 0x5865_F2FF), 0x1122_3380);
++      assert_eq!(fade(0x1122_33FF, 0x5865_F200), 0x1122_3300);
++   }
++}
+diff --git a/crates/runtime-desktop/src/lib.rs b/crates/runtime-desktop/src/lib.rs
+index ec84d1e3..a4953a11 100644
+--- a/crates/runtime-desktop/src/lib.rs
++++ b/crates/runtime-desktop/src/lib.rs
+@@ -17,6 +17,8 @@ mod backdrop;
+ mod badges;
+ mod builtins;
+ mod cache;
++#[cfg(all(target_os = "linux", x86_desktop))]
++mod call_button_colors;
+ mod call_buttons;
+ mod call_idle;
+ mod channel_gate;
+@@ -66,6 +68,8 @@ mod media_actions {
+    pub const fn note_row(_message: u64, _event: *const std::ffi::c_void) {}
+ }
+ mod fetch;
++#[cfg(all(target_os = "linux", x86_desktop))]
++mod fixed_colors;
+ mod floating_panels;
+ mod folder_column;
+ mod folder_icons;
+@@ -750,6 +754,10 @@ pub fn prepare(home: &Path) -> Result<(), Error> {
+    feature("start_minimized", start_minimized::install);
+    feature("gpui_font", || gpui_font::install(&image, &ix));
+    feature("mana_theme", || mana_theme::install(&image, &ix));
++   #[cfg(all(target_os = "linux", x86_desktop))]
++   feature("call_button_colors", || call_button_colors::install(&image, &ix));
++   #[cfg(all(target_os = "linux", x86_desktop))]
++   feature("fixed_colors", || fixed_colors::install(&image, &ix));
+    feature("gpui_theme", || gpui_theme::install(&image, &ix));
+    feature("element_rules", || elements::install(&image, &ix));
+    feature("window_frames", || frames::install(&ix));
+diff --git a/crates/runtime-desktop/src/located.rs b/crates/runtime-desktop/src/located.rs
+index be1941c1..f351d7f8 100644
+--- a/crates/runtime-desktop/src/located.rs
++++ b/crates/runtime-desktop/src/located.rs
+@@ -410,6 +410,16 @@ pub static VOICE_SETTINGS: Locator<locate::voice_settings::VoiceSettings> =
+       locate::voice_settings::voice_settings(ix)
+    });
+ #[cfg(all(target_os = "linux", x86_desktop))]
++pub static FIXED_COLOR: Locator<locate::fixed_color::FixedColor> =
++   Locator::new("fixed_color::fixed_color", |ix| {
++      locate::fixed_color::fixed_color(ix)
++   });
++#[cfg(all(target_os = "linux", x86_desktop))]
++pub static CALL_BUTTON: Locator<locate::fixed_color::CallButton> =
++   Locator::new("fixed_color::call_button", |ix| {
++      locate::fixed_color::call_button(ix)
++   });
++#[cfg(all(target_os = "linux", x86_desktop))]
+ pub static SPEAKING: Locator<usize> =
+    Locator::new("voice_settings::speaking", |ix| locate::voice_settings::speaking(ix));
+ #[cfg(all(windows, x86_desktop))]
+@@ -672,6 +682,10 @@ pub fn prefetch(ix: &LazyIndex<'_>) {
+       &VOICE_SETTINGS,
+       #[cfg(all(target_os = "linux", x86_desktop))]
+       &SPEAKING,
++      #[cfg(all(target_os = "linux", x86_desktop))]
++      &FIXED_COLOR,
++      #[cfg(all(target_os = "linux", x86_desktop))]
++      &CALL_BUTTON,
+       #[cfg(all(windows, x86_desktop))]
+       &GO_LIVE_CONTROLS,
+       &BUILTIN_TABLE,
+diff --git a/crates/runtime-desktop/src/mana_theme.rs b/crates/runtime-desktop/src/mana_theme.rs
+index 369ab6f7..295b43bb 100644
+--- a/crates/runtime-desktop/src/mana_theme.rs
++++ b/crates/runtime-desktop/src/mana_theme.rs
+@@ -498,6 +498,26 @@ pub fn install(image: &Image<'static>, ix: &crate::located::LazyIndex<'_>) {
+    );
+ }
+ 
++/// Whether the installed colors are a Sunbird theme's.
++#[cfg(all(target_os = "linux", x86_desktop))]
++pub fn themed() -> bool {
++   SUNBIRD_THEMED.load(Ordering::Relaxed)
++}
++
++/// Where each of `names` sits in a color table, `u32::MAX` for one this build
++/// lacks, or `None` unless a table is `size` bytes.
++#[cfg(all(target_os = "linux", x86_desktop))]
++pub fn token_offsets<const N: usize>(names: &[&str; N], size: usize) -> Option<[u32; N]> {
++   let hooks = HOOKS.get().filter(|hooks| hooks.colors_size == size)?;
++   let mut table = AlignedBuf::filled(size, 0);
++   let base = table.as_mut_ptr() as usize;
++   Some(names.map(|name| {
++      lookup_token_mut(hooks.get_mut, &mut table, name)
++         .and_then(|ptr| u32::try_from(ptr as usize - base).ok())
++         .unwrap_or(u32::MAX)
++   }))
++}
++
+ /// Whether the cross-platform `ManaTheme` semantic engine is active and has at
+ /// least one live UI-thread drain site.
+ #[must_use]
+diff --git a/crates/sigs/src/locate.rs b/crates/sigs/src/locate.rs
+index aabdd891..ac302461 100644
+--- a/crates/sigs/src/locate.rs
++++ b/crates/sigs/src/locate.rs
+@@ -155,6 +155,8 @@ pub mod voice_join;
+ #[cfg(desktop_locators)]
+ pub mod voice_settings;
+ #[cfg(desktop_locators)]
++pub mod fixed_color;
++#[cfg(desktop_locators)]
+ pub mod titlebar;
+ #[cfg(desktop_locators)]
+ pub mod tokio;
+@@ -995,6 +997,34 @@ pub const LOCATORS: &[Locator] = &[
+       },
+    },
+    #[cfg(desktop_locators)]
++   Locator {
++      name:     "fixed color",
++      families: DESKTOP,
++      run:      |ix| {
++         use phoenix_hook::image::Format;
++         if redraw_desktop(ix) && ix.image.format == Format::Elf {
++            let found = fixed_color::fixed_color(ix)?;
++            hookable(ix, found.color).map(|entry| format!("{found:x?}, {entry}"))
++         } else {
++            Ok("unsupported desktop target".to_owned())
++         }
++      },
++   },
++   #[cfg(desktop_locators)]
++   Locator {
++      name:     "call button",
++      families: DESKTOP,
++      run:      |ix| {
++         use phoenix_hook::image::Format;
++         if redraw_desktop(ix) && ix.image.format == Format::Elf {
++            let found = fixed_color::call_button(ix)?;
++            hookable(ix, found.colors).map(|entry| format!("{found:x?}, {entry}"))
++         } else {
++            Ok("unsupported desktop target".to_owned())
++         }
++      },
++   },
++   #[cfg(desktop_locators)]
+    Locator {
+       name:     "voice speaking",
+       families: DESKTOP,
+diff --git a/crates/sigs/src/locate/fixed_color.rs b/crates/sigs/src/locate/fixed_color.rs
+new file mode 100644
+index 00000000..b63370bd
+--- /dev/null
++++ b/crates/sigs/src/locate/fixed_color.rs
+@@ -0,0 +1,127 @@
++//! `theme.color(0xRRGGBBAA)`, which Discord's views call for the colors they
++//! hard-code instead of taking from the semantic table.
++
++use iced_x86::{
++   Decoder,
++   DecoderOptions,
++   Mnemonic,
++   Register,
++};
++
++use crate::{
++   Found,
++   index::{
++      Func,
++      Index,
++      Op,
++   },
++   locate::abi::{
++      Abi,
++      Arg::{
++         Ptr,
++         Scalar,
++      },
++   },
++   only,
++};
++
++/// The blurple a mention's pill turns under the pointer.
++const BLURPLE: u64 = 0x5865_F2FF;
++/// The most the method spans: it loads the saturation and tail calls.
++const SIZE: usize = 32;
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct FixedColor {
++   /// `fn(colors: &SemanticColors, rgba: u32) -> u32`
++   pub color:      usize,
++   /// Where the saturation it applies sits, an `f32` that ends the table.
++   pub saturation: usize,
++}
++
++pub fn fixed_color(ix: &Index<'_>) -> Found<FixedColor> {
++   let painter = ix
++      .literal(b"role-mention-dot<")
++      .one("the painter of mention pills")?;
++   let arg = ix.isa.arg(1).ok_or("no second argument")?;
++   let steps = painter.steps();
++   let mut colors = steps
++      .windows(2)
++      .filter(|pair| {
++         matches!(pair[0].op, Op::Imm { reg, value, .. } if reg == arg && value == BLURPLE)
++      })
++      .filter_map(|pair| painter.callee(&pair[1]))
++      .collect::<Vec<_>>();
++   colors.sort_unstable();
++   colors.dedup();
++   let color = only(colors, "the method behind a pill's blurple")?;
++   let saturation = saturation(ix, &ix.func(color)?)
++      .ok_or("the blurple's method does not open with the saturation")?;
++   Abi::plain(&[Ptr, Scalar]).check(ix, "fixed color", color)?;
++   Ok(FixedColor { color, saturation })
++}
++
++/// What a call's round button is drawn with: its fill, icon and hover fill,
++/// for the kind of button it is. The neutral kinds' are hard-coded, past
++/// [`FixedColor::color`] too.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
++pub struct CallButton {
++   /// `fn(out: &mut Colors, kind: u8, theme: &ThemeRef) -> &mut Colors`
++   pub colors: usize,
++   /// How many kinds its jump table has.
++   pub kinds:  usize,
++}
++
++/// `Some(0xFFFFFF1A)`, the neutral button's fill, as one store writes it.
++const NEUTRAL_FILL: u64 = 0xFFFF_FF1A_0000_0001;
++const MAX_KINDS: usize = 16;
++
++pub fn call_button(ix: &Index<'_>) -> Found<CallButton> {
++   let color = ix.func(fixed_color(ix)?.color)?;
++   let func = color
++      .callers()
++      .filter(|func| {
++         func
++            .steps()
++            .iter()
++            .any(|step| matches!(step.op, Op::Imm { value: NEUTRAL_FILL, .. }))
++      })
++      .one("the colors of a call's buttons")?;
++   let table = func
++      .steps()
++      .iter()
++      .find_map(|step| {
++         match step.op {
++            Op::Addr { target, .. } => Some(target),
++            _ => None,
++         }
++      })
++      .ok_or("a call button's kinds have no jump table")?;
++   let kinds = (0..MAX_KINDS)
++      .take_while(|kind| {
++         ix.image
++            .read(table + kind * 4, 4)
++            .and_then(|entry| entry.try_into().ok())
++            .and_then(|entry| table.checked_add_signed(i32::from_le_bytes(entry) as isize))
++            .is_some_and(|block| (func.start..func.end).contains(&block))
++      })
++      .count();
++   Abi::sret(&[Scalar, Ptr]).check(ix, "call button colors", func.start)?;
++   Ok(CallButton {
++      colors: func.start,
++      kinds,
++   })
++}
++
++fn saturation(ix: &Index<'_>, func: &Func<'_>) -> Option<usize> {
++   if func.size() > SIZE {
++      return None;
++   }
++   let step = *func.steps().first()?;
++   let code = ix.image.read(step.at, usize::from(step.len))?;
++   let load = Decoder::new(64, code, DecoderOptions::NONE).decode();
++   (load.mnemonic() == Mnemonic::Movss
++      && load.memory_base() == Register::RDI
++      && load.memory_index() == Register::None)
++      .then(|| usize::try_from(load.memory_displacement64()).ok())
++      .flatten()
++}
+-- 
+2.98.0
+
