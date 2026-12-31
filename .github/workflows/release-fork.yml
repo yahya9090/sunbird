@@ -36,8 +36,11 @@ jobs:
           data = open(so_path, "rb").read()
           crc = zlib.crc32(data) & 0xFFFFFFFF
 
-          m = re.search(rb"phoenix-version:([^;]+);", data)
-          version = m.group(1).decode() if m else os.environ.get("GITHUB_SHA", "dev")[:9]
+          # The binary also holds format strings that start with the marker.
+          m = re.search(rb"phoenix-version:([0-9A-Za-z._-]+);", data)
+          if not m:
+              raise SystemExit("libphoenix.so holds no phoenix-version marker")
+          version = m.group(1).decode()
 
           # Start from upstream version.json so bundled/wasm plugin lists & CRCs stay current.
           try:
